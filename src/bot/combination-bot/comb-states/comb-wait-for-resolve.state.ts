@@ -250,6 +250,16 @@ class CombWaitForResolveState {
         }
       }
 
+      if (
+        !shouldExit &&
+        !this.bot.partialTpTaken &&
+        this.bot.isPartialTakeProfitEnabled() &&
+        !this.bot.justManuallyClosedBy &&
+        !this.isManuallyClosingBy
+      ) {
+        await this.bot.tryPartialTakeProfit(price);
+      }
+
       // TP_PB v2: fixed TP from avg–LTP gap at /tp_pb time; no trailing. Runs without SR.
       if (
         !shouldExit &&

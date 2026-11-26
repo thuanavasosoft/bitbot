@@ -9,7 +9,7 @@ import { AsyncMutex } from "@/utils/async-mutex.util";
 import BigNumber from "bignumber.js";
 import CombBotInstance from "./comb-bot-instance";
 import { formatDurationAsHoursMinutes, getCombNextOptimizationRemainingMs } from "./comb-utils";
-import type { CombInstanceConfig, CombState, CombInstanceEvent, CombMarginPercentBasis, CombTradeMarginMode, IClosePositionMsgToCopyTrader, IOpenPositionMsgToCopyTrader, TrailCutMode } from "./comb-types";
+import type { CombInstanceConfig, CombState, CombInstanceEvent, CombTradeMarginMode, IClosePositionMsgToCopyTrader, IOpenPositionMsgToCopyTrader, TrailCutMode } from "./comb-types";
 // import CombMsgBrokerService from "./comb-services/comb-msg-broker.service";
 // import CombWsServerService, { ILeverageMap, IWSMessage, IWSWelcomeMessage } from "./comb-services/comb-ws-server.service";
 import { formatCombJustManuallyClosedIndicator } from "./comb-candle-watcher";
@@ -86,14 +86,6 @@ function optionalFiniteNumber(raw: number | undefined): number | undefined {
 
 function parseTrailCutMode(raw: string | undefined): TrailCutMode {
   return raw?.trim().toLowerCase() === "multiplier" ? "multiplier" : "extreme";
-}
-
-function parseMarginPercentBasis(raw: string | undefined): CombMarginPercentBasis | "invalid" | undefined {
-  if (raw == null || raw.trim() === "") return undefined;
-  const value = raw.trim().toLowerCase();
-  if (value === "natural") return "natural";
-  if (value === "virtual_independent") return "virtual_independent";
-  return "invalid";
 }
 
 /** Trail cut is on only when the cut percent is in (0, 100) and at least one filter is set. */
@@ -210,6 +202,20 @@ function loadCombConfigForBot(botIndex: number): CombInstanceConfig {
     hardTakeProfitRaw !== undefined && Number.isFinite(hardTakeProfitRaw) && hardTakeProfitRaw > 0
       ? hardTakeProfitRaw
       : undefined;
+  const partialTpMinUpnlRaw = envNumRequired(prefix + "PARTIAL_TP_MIN_UPNL_PERCENT");
+  const partialTpAmountRaw = envNumRequired(prefix + "PARTIAL_TP_AMOUNT_PERCENT");
+  const partialTpMinUpnl =
+    partialTpMinUpnlRaw !== undefined && Number.isFinite(partialTpMinUpnlRaw) && partialTpMinUpnlRaw > 0
+      ? partialTpMinUpnlRaw
+      : undefined;
+  const partialTpAmount =
+    partialTpAmountRaw !== undefined &&
+    Number.isFinite(partialTpAmountRaw) &&
+    partialTpAmountRaw > 0 &&
+    partialTpAmountRaw <= 100
+      ? partialTpAmountRaw
+      : undefined;
+  const partialTpEnabled = partialTpMinUpnl != null && partialTpAmount != null;
   const badEntryLongRocHighThreshold = optionalPercentThresholdToFraction(
     envNumRequired(prefix + "BAD_ENTRY_LONG_ROC_HIGH_THRESHOLD_PCT"),
   );
@@ -236,14 +242,6 @@ function loadCombConfigForBot(botIndex: number): CombInstanceConfig {
     marginPercentRaw !== undefined && Number.isFinite(marginPercentRaw) && marginPercentRaw > 0
       ? Math.min(marginPercentRaw, 100)
       : undefined;
-  const marginPercentBasisRaw = parseMarginPercentBasis(envStrRequired(prefix + "MARGIN_PERCENT_BASIS"));
-  if (marginPercentBasisRaw === "invalid") {
-    const message = `[COMB] Combination-bot stopped: invalid COMB_BOT_${botIndex}_MARGIN_PERCENT_BASIS. Use natural or virtual_independent.`;
-    console.error(message);
-    TelegramService.queueMsg(message, process.env.TELEGRAM_CHAT_ID);
-    process.exit(1);
-  }
-  const marginPercentBasis: CombMarginPercentBasis = marginPercentBasisRaw ?? "natural";
   if (marginTradeMode === "percent_balance" && startingBalance == null) {
     const message = `[COMB] Combination-bot stopped: COMB_BOT_${botIndex}_MARGIN_TRADE_MODE=percent_balance requires COMB_BOT_${botIndex}_STARTING_BALANCE > 0.`;
     console.error(message);
@@ -255,13 +253,14 @@ function loadCombConfigForBot(botIndex: number): CombInstanceConfig {
     TELEGRAM_CHAT_ID: telegramChatId,
     MARGIN_STOP_LOSS: marginStopLoss,
     HARD_TAKE_PROFIT_PCT: hardTakeProfit,
+    PARTIAL_TP_MIN_UPNL_PERCENT: partialTpEnabled ? partialTpMinUpnl : undefined,
+    PARTIAL_TP_AMOUNT_PERCENT: partialTpEnabled ? partialTpAmount : undefined,
     BAD_ENTRY_LONG_ROC_HIGH_THRESHOLD_PCT: badEntryLongRocHighThreshold,
     BAD_ENTRY_SHORT_ROC_LOW_THRESHOLD_PCT: badEntryShortRocLowThreshold,
     BAD_ENTRY_MIN_UNREALIZED_PNL_PERCENT: badEntryMinUnrealizedPnlPercent,
     MARGIN_TRADE_MODE: marginTradeMode,
     STARTING_BALANCE: startingBalance,
     MARGIN_PERCENT_OF_BALANCE: marginPercentOfBalance,
-    MARGIN_PERCENT_BASIS: marginPercentBasis,
     ...readTrailCutConfig(prefix),
   } as CombInstanceConfig;
 }
@@ -827,6 +826,8 @@ class CombinationBot {
         para,
         "/set_tp all|{SYMBOL} {percent} — Hard take profit as % of margin \n(e.g. /set_tp all 40). 0 = disabled.",
         para,
+        "/set_partial_tp all|{SYMBOL} {threshold} {amount} — Once per position, close {amount}% of the size when unrealized PnL reaches {threshold}% of margin. The rest stays open \n(e.g. /set_partial_tp all 50 50). 0 0 = disabled. Amount must be 1–100.",
+        para,
         "/set_roc_filter all|{SYMBOL} {long_pct} {short_pct} — Bad-entry ROC filter \n(e.g. /set_roc_filter all 0.6 0.6). Both values required. 0 = disabled for that side.",
         para,
         "/set_bad_entry_min_pnl all|{SYMBOL} {percent|off} — Bad-entry close only when candle-close uPnL (% of margin) is above this \n(e.g. /set_bad_entry_min_pnl all 10). off = consolidation alone. 0 means only when uPnL is positive.",
@@ -1005,6 +1006,8 @@ class CombinationBot {
       TELEGRAM_CHAT_ID: telegramChatId,
       MARGIN_STOP_LOSS: stopLoss && stopLoss > 0 ? stopLoss : undefined,
       HARD_TAKE_PROFIT_PCT: hardTakeProfit && hardTakeProfit > 0 ? hardTakeProfit : undefined,
+      PARTIAL_TP_MIN_UPNL_PERCENT: defaults.partialTpMinUpnlPercent,
+      PARTIAL_TP_AMOUNT_PERCENT: defaults.partialTpAmountPercent,
       BAD_ENTRY_LONG_ROC_HIGH_THRESHOLD_PCT: defaults.badEntryLongRocHighThreshold,
       BAD_ENTRY_SHORT_ROC_LOW_THRESHOLD_PCT: defaults.badEntryShortRocLowThreshold,
       BAD_ENTRY_MIN_UNREALIZED_PNL_PERCENT: defaults.badEntryMinUnrealizedPnlPercent,
@@ -1944,6 +1947,91 @@ class CombinationBot {
     };
     TelegramService.appendTgCmdHandler("set_tp", handleSetTp);
     TelegramService.appendTgCmdHandler("set_htp", handleSetTp);
+
+    TelegramService.appendTgCmdHandler("set_partial_tp", async (ctx) => {
+      const chatId = ctx.chat?.id;
+      if (chatId === undefined) return;
+      const parts = (ctx.text || "").trim().split(/\s+/).filter(Boolean);
+
+      if (!this.generalChatId || String(chatId) !== String(this.generalChatId)) {
+        TelegramService.queueMsgPriority("Use /set_partial_tp in the general channel.", String(chatId));
+        return;
+      }
+
+      const target = parts[1];
+      const thresholdStr = parts[2];
+      const amountStr = parts[3];
+      if (!target || thresholdStr === undefined || amountStr === undefined) {
+        TelegramService.queueMsgPriority(
+          "Usage: /set_partial_tp all {threshold} {amount} or /set_partial_tp {SYMBOL} {threshold} {amount} (e.g. /set_partial_tp all 50 50). 0 0 = disabled.",
+          this.generalChatId
+        );
+        return;
+      }
+      const threshold = Number(thresholdStr);
+      const amount = Number(amountStr);
+      const disabling = threshold === 0 && amount === 0;
+      const valid =
+        disabling ||
+        (Number.isFinite(threshold) &&
+          threshold > 0 &&
+          Number.isFinite(amount) &&
+          amount > 0 &&
+          amount <= 100);
+      if (!valid) {
+        TelegramService.queueMsgPriority(
+          "Threshold must be greater than 0 and amount must be from 1 to 100. Use 0 0 to disable.",
+          this.generalChatId
+        );
+        return;
+      }
+
+      const applyToInstance = async (inst: CombBotInstance): Promise<void> => {
+        inst.applyPartialTakeProfit(threshold, amount);
+        const status = inst.formatPartialTakeProfitStatus();
+        if (inst.telegramChatId) {
+          TelegramService.queueMsg(
+            disabling
+              ? `Partial take profit disabled for ${inst.symbol}.`
+              : `${status} for ${inst.symbol}.${inst.currActivePosition ? " Recalculated for open position." : ""}`,
+            inst.telegramChatId
+          );
+        }
+        if (inst.currActivePosition) {
+          await inst.refreshChartAndTrailingLevels();
+        }
+      };
+
+      if (target.toLowerCase() === "all") {
+        const symbolsStr = this.instances.map((i) => i.symbol).join(", ");
+        TelegramService.queueMsgPriority(
+          disabling
+            ? `Partial take profit disabled on all instances (${symbolsStr}).`
+            : `Setting partial take profit to threshold ${threshold}% and amount ${amount}% on all instances (${symbolsStr}).`,
+          this.generalChatId
+        );
+        for (const inst of this.instances) {
+          await applyToInstance(inst);
+        }
+        return;
+      }
+
+      const inst = this.instances.find((i) => i.symbol.toUpperCase() === target.toUpperCase());
+      if (!inst) {
+        TelegramService.queueMsgPriority(
+          `Unknown symbol: ${target}. Available: ${this.instances.map((i) => i.symbol).join(", ")}`,
+          this.generalChatId
+        );
+        return;
+      }
+      await applyToInstance(inst);
+      TelegramService.queueMsgPriority(
+        disabling
+          ? `Partial take profit disabled for ${inst.symbol}.`
+          : `${inst.formatPartialTakeProfitStatus()} for ${inst.symbol}.`,
+        this.generalChatId
+      );
+    });
 
     TelegramService.appendTgCmdHandler("set_roc_filter", async (ctx) => {
       const chatId = ctx.chat?.id;

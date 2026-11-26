@@ -17,9 +17,6 @@ export type CombSide = "long" | "short";
 /** How next-entry margin is sized. Distinct from exchange `IPosition.marginMode`. */
 export type CombTradeMarginMode = "percent_balance" | "fixed";
 
-/** Which PnL updates paper equity when MARGIN_TRADE_MODE=percent_balance. */
-export type CombMarginPercentBasis = "natural" | "virtual_independent";
-
 export type CombBacktestRunSummary = {
   symbol: string;
   interval: "1m";
@@ -125,7 +122,7 @@ export interface CombInstanceConfig {
   /** Next-entry sizing. `percent_balance` requires STARTING_BALANCE. */
   MARGIN_TRADE_MODE: CombTradeMarginMode;
   /**
-   * `percent_balance`: required paper starting equity. Equity compounds with PnL.
+   * `percent_balance`: required paper starting equity. Equity compounds from virtual-close PnL.
    * `fixed`: optional balance cap. Omit to use 10 × MARGIN. Profits refill up to this cap.
    * The symbol instance stops when the fixed balance falls below MARGIN.
    */
@@ -135,13 +132,6 @@ export interface CombInstanceConfig {
    * percent is derived from initial MARGIN / STARTING_BALANCE.
    */
   MARGIN_PERCENT_OF_BALANCE?: number;
-  /**
-   * Paper-equity compounding source when MARGIN_TRADE_MODE=percent_balance.
-   * `natural`: virtual SL/TP does not move equity; the later natural close does.
-   * `virtual_independent`: equity uses the virtual close PnL.
-   * Default: natural.
-   */
-  MARGIN_PERCENT_BASIS?: CombMarginPercentBasis;
   TRIGGER_BUFFER_PERCENTAGE: number;
   N_SIGNAL_AND_ATR_LENGTH: number;
   UPDATE_INTERVAL_MINUTES: number;
@@ -154,6 +144,14 @@ export interface CombInstanceConfig {
   MARGIN_STOP_LOSS?: number;
   /** Hard take profit as % of margin (ROM), same semantics as dashboard takeProfitPercentage. Undefined = disabled. */
   HARD_TAKE_PROFIT_PCT?: number;
+  /**
+   * Partial take profit. Both must be set. Undefined = disabled.
+   * Threshold is unrealized PnL as % of margin. Amount is the percent of that uPnL (and of size) to close.
+   * The rest of the position stays open.
+   */
+  PARTIAL_TP_MIN_UPNL_PERCENT?: number;
+  /** Percent of the unrealized PnL to lock in. 100 closes the whole position. */
+  PARTIAL_TP_AMOUNT_PERCENT?: number;
   /** Long bad-entry if rocHigh exceeds this fraction (e.g. 0.006 = 0.6%). Undefined = disabled. */
   BAD_ENTRY_LONG_ROC_HIGH_THRESHOLD_PCT?: number;
   /** Short bad-entry if rocLow is below -abs(this) fraction. Undefined = disabled. */

@@ -164,6 +164,19 @@ class CombCandleWatcher {
         hardTakeProfitLevel = this.bot.currTakeProfitPrice;
       }
 
+      let partialTpLevel: { price: number; amount: number } | null = null;
+      if (
+        this.bot.currPartialTpPrice != null &&
+        this.bot.isPartialTakeProfitEnabled() &&
+        this.bot.currActivePosition &&
+        !this.bot.partialTpTaken
+      ) {
+        partialTpLevel = {
+          price: this.bot.currPartialTpPrice,
+          amount: this.bot.partialTpAmountPercent ?? 0,
+        };
+      }
+
       let trailCutMinProfit: { price: number; percent: number } | null = null;
       const minUnrealizedPct = this.bot.trailCutMinMfePercent;
       const openPos = this.bot.currActivePosition;
@@ -223,6 +236,7 @@ class CombCandleWatcher {
               : undefined,
             marginStopLossLevel ? { price: marginStopLossLevel ?? 0, percent: this.bot.marginStopLossPercent ?? 0 } : null,
             trailCutMinProfit,
+            partialTpLevel,
           ),
         {
           label: "[CombCandleWatcher] generateImageOfCandlesWithSupportResistance",
@@ -250,6 +264,9 @@ class CombCandleWatcher {
         : "";
       const hardTpMsg = this.bot.isHardTakeProfitEnabled()
         ? `\n${this.bot.formatHardTakeProfitStatus()}`
+        : "";
+      const partialTpMsg = this.bot.isPartialTakeProfitEnabled()
+        ? `\n${this.bot.formatPartialTakeProfitStatus()}`
         : "";
       const paramsMsg =
         `\nTrailing ATR Length: ${this.bot.trailingAtrLength}` +
@@ -280,7 +297,7 @@ class CombCandleWatcher {
         `ROC High: ${rocHighVal} | ROC Low: ${rocLowVal}\n` +
         `StdDev: ${stdDevVal}${consolidationMsg}\n` +
         `Resistance: ${quantizedResistance !== null ? quantizedResistance.toLocaleString() : "N/A"} (Trigger): ${this.bot.longTrigger !== null ? this.bot.longTrigger.toLocaleString() : "N/A"}\n` +
-        `Support: ${quantizedSupport !== null ? quantizedSupport.toLocaleString() : "N/A"} (Trigger): ${this.bot.shortTrigger !== null ? this.bot.shortTrigger.toLocaleString() : "N/A"}\n\n--Closing Params--${badEntryMsg}${liqMsg}${trailingMsg}${trailCutMsg}${tpPbMsg}${marginSlMsg}${hardTpMsg}\n\n--Trail Settings--${paramsMsg}${optimizationAgeMsg}\n${closedIndicator}`
+        `Support: ${quantizedSupport !== null ? quantizedSupport.toLocaleString() : "N/A"} (Trigger): ${this.bot.shortTrigger !== null ? this.bot.shortTrigger.toLocaleString() : "N/A"}\n\n--Closing Params--${badEntryMsg}${liqMsg}${trailingMsg}${trailCutMsg}${tpPbMsg}${marginSlMsg}${hardTpMsg}${partialTpMsg}\n\n--Trail Settings--${paramsMsg}${optimizationAgeMsg}\n${closedIndicator}`
       );
       this.bot.lastSRUpdateTime = Date.now();
     } catch (err) {

@@ -142,6 +142,7 @@ export async function generateImageOfCandlesWithSupportResistance(
   takeProfitLevel?: number | { price: number; percent: number } | null,
   marginStopLossLevel?: { price: number, percent: number } | null,
   trailCutMinProfit?: { price: number; percent: number } | null,
+  partialTpLevel?: { price: number; amount: number } | null,
 ): Promise<Buffer> {
   const canvas = createCanvas(1000, 1000);
   const ctx = canvas.getContext('2d');
@@ -369,6 +370,33 @@ export async function generateImageOfCandlesWithSupportResistance(
     };
   }
 
+  if (partialTpLevel != null && Number.isFinite(partialTpLevel.price) && partialTpLevel.price > 0) {
+    const partialColor = "#7C3AED";
+    annotations.partialTakeProfit = {
+      type: 'line' as any,
+      yMin: partialTpLevel.price,
+      yMax: partialTpLevel.price,
+      borderColor: partialColor,
+      borderWidth: 2,
+      borderDash: [6, 4],
+      label: {
+        display: true,
+        content: [`Partial TP ${partialTpLevel.amount}%`],
+        position: "end",
+        backgroundColor: partialColor,
+        color: "#FFFFFF",
+        xAdjust: 4,
+        font: {
+          size: 11,
+          weight: "bold",
+        },
+        padding: 4,
+        borderRadius: 4,
+        textAlign: "left",
+      },
+    };
+  }
+
   if (trailCutMinProfit != null && Number.isFinite(trailCutMinProfit.price) && trailCutMinProfit.price > 0) {
     const cutColor = "#B8860B";
     annotations.trailCutMinProfit = {
@@ -526,17 +554,19 @@ export async function generateImageOfCandlesWithSupportResistance(
 
   const candleLow = Math.min(...lowSeries);
   const candleHigh = Math.max(...highSeries);
+  const extraPrices = [trailCutMinProfit?.price, partialTpLevel?.price].filter(
+    (price): price is number => price != null && Number.isFinite(price) && (price < candleLow || price > candleHigh),
+  );
   let yScale: { min: number; max: number } | undefined;
-  if (
-    trailCutMinProfit != null &&
-    Number.isFinite(trailCutMinProfit.price) &&
-    (trailCutMinProfit.price < candleLow || trailCutMinProfit.price > candleHigh)
-  ) {
-    const price = trailCutMinProfit.price;
-    const yPad = Math.max(candleHigh - candleLow, Math.abs(price - candleHigh), Math.abs(price - candleLow)) * 0.04;
+  if (extraPrices.length > 0) {
+    const span = Math.max(
+      candleHigh - candleLow,
+      ...extraPrices.map((price) => Math.max(Math.abs(price - candleHigh), Math.abs(price - candleLow))),
+    );
+    const yPad = span * 0.04;
     yScale = {
-      min: Math.min(candleLow, price) - yPad,
-      max: Math.max(candleHigh, price) + yPad,
+      min: Math.min(candleLow, ...extraPrices) - yPad,
+      max: Math.max(candleHigh, ...extraPrices) + yPad,
     };
   }
 

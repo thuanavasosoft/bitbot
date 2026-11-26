@@ -272,6 +272,71 @@ Updated: ${new Date(order.updateTs).toISOString()}`;
     }
   }
 
+  /**
+   * Close `amountFrac` of the live position. Does not broadcast a full close to copy traders.
+   * The caller keeps the remaining position open.
+   */
+  async partialClose(amountFrac: number): Promise<{ fillPrice: number; closedQty: number }> {
+    const livePosition = await withRetries(
+      () => ExchangeService.getPosition(this.bot.symbol),
+      { label: "[COMB] getPosition (partial tp)", retries: 5, minDelayMs: 5000, isTransientError, onRetry: (o) => console.warn(`${o.label} retrying:`, o.error) }
+    );
+    if (!livePosition) throw new Error("[COMB] No active position to partially close");
+    const fullQty = this.sanitizeBaseQty(Math.abs(livePosition.size));
+    const closeQty = this.sanitizeBaseQty(fullQty * amountFrac);
+    if (!Number.isFinite(closeQty) || closeQty <= 0 || closeQty >= fullQty) {
+      throw new Error("[COMB] Partial close quantity is not smaller than the position");
+    }
+    const orderSide = livePosition.side === "long" ? "sell" : "buy";
+    const clientOrderId = await ExchangeService.generateClientOrderId();
+    const orderHandle = this.bot.orderWatcher?.preRegister(clientOrderId);
+    this.bot.trackCloseOrderId(clientOrderId);
+    try {
+      console.log(`[COMB] Partial TP ${orderSide.toUpperCase()} market order (base: ${closeQty} of ${fullQty}) symbol=${this.bot.symbol}`);
+      const orderResp = await withRetries(
+        async () => {
+          try {
+            return await ExchangeService.placeOrder({ symbol: livePosition.symbol, orderType: "market", orderSide, baseAmt: closeQty, clientOrderId });
+          } catch (err) {
+            const existing = await withRetries(() => ExchangeService.getOrderDetail(livePosition.symbol, clientOrderId), { label: "[COMB] getOrderDetail existing (partial tp)", retries: 5, minDelayMs: 5000, isTransientError, onRetry: ({ attempt, delayMs, error, label }) => { console.warn(`${label} retrying (attempt=${attempt}, delayMs=${delayMs}):`, error); } });
+            if (existing) return;
+            throw err;
+          }
+        },
+        { label: "[COMB] placeOrder (partial tp)", retries: 5, minDelayMs: 5000, isTransientError, onRetry: (o) => console.warn(`${o.label} retrying:`, o.error) }
+      );
+      let fillPrice = 0;
+      try {
+        const fillUpdateResp = await orderHandle?.wait();
+        fillPrice = fillUpdateResp?.executionPrice ?? 0;
+      } catch {
+        const orderDetail = await withRetries(() => ExchangeService.getOrderDetail(livePosition.symbol, clientOrderId), { label: "[COMB] getOrderDetail (partial tp)", retries: 5, minDelayMs: 5000, isTransientError, onRetry: ({ attempt, delayMs, error, label }) => { console.warn(`${label} retrying (attempt=${attempt}, delayMs=${delayMs}):`, error); } });
+        fillPrice = orderDetail?.avgPrice ?? 0;
+      }
+      if (!(fillPrice > 0)) fillPrice = livePosition.avgPrice;
+      this.bot.queueMsg(this.formatOrderDetailMsg({
+        id: orderResp?.orderId!,
+        symbol: this.bot.symbol,
+        avgPrice: fillPrice,
+        updateTs: Date.now(),
+        execQty: closeQty,
+        clientOrderId,
+        execValue: closeQty * fillPrice,
+        createdTs: Date.now(),
+        orderQuantity: closeQty,
+        side: orderSide,
+        status: "filled",
+        type: "market",
+      }, "PARTIAL TP ORDER"));
+      return { fillPrice, closedQty: closeQty };
+    } catch (e) {
+      orderHandle?.cancel();
+      throw e;
+    } finally {
+      this.bot.untrackCloseOrderId(clientOrderId);
+    }
+  }
+
   async fetchClosedPositionSnapshot(positionId: number, maxRetries = 5): Promise<IPosition | undefined> {
     for (let attempt = 0; attempt < maxRetries; attempt++) {
       const history = await withRetries(() => ExchangeService.getPositionsHistory({ positionId }), { label: "[COMB] getPositionsHistory (close)", retries: 5, minDelayMs: 5000, isTransientError, onRetry: (o) => console.warn(`${o.label} retrying:`, o.error) });

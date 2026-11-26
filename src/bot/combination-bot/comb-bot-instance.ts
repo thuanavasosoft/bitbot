@@ -124,9 +124,7 @@ class CombBotInstance {
   equity?: number;
   /** Trade margin as % of equity (0 exclusive–100]. Derived from MARGIN if env percent omitted. */
   marginPercentOfBalance?: number;
-  /** `virtual_independent`: paper equity compounds on the virtual close PnL. */
-  marginPercentBasis: "natural" | "virtual_independent" = "natural";
-  /** Net PnL booked by the virtual close. Used for paper equity when basis is virtual_independent. */
+  /** Net PnL booked by the virtual close. Paper equity compounds from this. */
   virtualCloseNetPnl?: number;
   /** Fixed-balance PnL for this cycle was already booked at the exchange close. */
   private fixedBankrollPnLBooked = false;
@@ -214,6 +212,14 @@ class CombBotInstance {
   hardTakeProfitPercent?: number;
   /** Take-profit trigger price for the current position. Cleared on close. */
   currTakeProfitPrice?: number;
+  /** Unrealized PnL as % of margin that arms a one-time partial close. Undefined = disabled. */
+  partialTpMinUpnlPercent?: number;
+  /** Percent of that unrealized PnL, and of position size, to close. */
+  partialTpAmountPercent?: number;
+  /** Price where the partial take profit arms. */
+  currPartialTpPrice?: number;
+  /** Partial take profit already fired for the open position. */
+  partialTpTaken = false;
   /** Latest breakout signal from the candle watcher (S/R, ROC high/low, consolidation). */
   lastSignalResult: CombSignalResult | null = null;
   /** Signal snapshot taken at entry; used for bad-entry ROC and consolidation window. */
@@ -348,7 +354,6 @@ class CombBotInstance {
       }
       this.syncTradeMarginFromEquity();
     }
-    this.marginPercentBasis = config.MARGIN_PERCENT_BASIS ?? "natural";
     this.triggerBufferPercentage = config.TRIGGER_BUFFER_PERCENTAGE;
     this.nSignal = config.N_SIGNAL_AND_ATR_LENGTH;
     this.trailingAtrLength = config.N_SIGNAL_AND_ATR_LENGTH;
@@ -360,6 +365,8 @@ class CombBotInstance {
     this.telegramChatId = config.TELEGRAM_CHAT_ID;
     this.marginStopLossPercent = config.MARGIN_STOP_LOSS;
     this.hardTakeProfitPercent = config.HARD_TAKE_PROFIT_PCT;
+    this.partialTpMinUpnlPercent = config.PARTIAL_TP_MIN_UPNL_PERCENT;
+    this.partialTpAmountPercent = config.PARTIAL_TP_AMOUNT_PERCENT;
     this.badEntryLongRocHighThreshold = config.BAD_ENTRY_LONG_ROC_HIGH_THRESHOLD_PCT;
     this.badEntryShortRocLowThreshold = config.BAD_ENTRY_SHORT_ROC_LOW_THRESHOLD_PCT;
     this.badEntryMinUnrealizedPnlPercent = config.BAD_ENTRY_MIN_UNREALIZED_PNL_PERCENT;
@@ -794,20 +801,13 @@ class CombBotInstance {
     const equity = formatEnUsNumber(this.equity ?? 0, 4);
     const started = formatEnUsNumber(this.startingBalance!, 2);
     const percent = formatEnUsNumber(this.marginPercentOfBalance ?? 0, 4);
-    const basis =
-      this.marginPercentBasis === "virtual_independent"
-        ? "virtual independent (virtual close PnL)"
-        : "natural only";
     return [
-      `Paper equity: ${equity} USDT (started at ${started}) (basis: ${basis})`,
+      `Paper equity: ${equity} USDT (started at ${started}) (virtual independent)`,
       `Next-entry size: ${nextEntry} USDT (${percent}% of paper equity)`,
     ].join("\n");
   }
 
-  /**
-   * Same 0.05% notional fee as dashboard trail-mult backtest (entry + exit).
-   * Used only for simulated natural PnL after a virtual close.
-   */
+  /** Same 0.05% notional fee as dashboard trail-mult backtest (entry + exit). */
   private static readonly DASHBOARD_FEE_RATE = 0.05 / 100;
   private static readonly FIXED_BANKROLL_MARGIN_MULTIPLE = 10;
 
@@ -822,50 +822,7 @@ class CombBotInstance {
     return rounded.times(tickSize).toNumber();
   }
 
-  /**
-   * Natural PnL as if the position stayed open until trailing/liquidation.
-   * Timing matches dashboard (equity updates at strategy clear). Exit price is live LTP/mark.
-   */
-  async computeSimulatedNaturalNetPnl(args: { isLiquidation?: boolean }): Promise<number> {
-    const position = this.currActivePosition;
-    const avgPrice = position?.avgPrice;
-    const size = position ? Math.abs(position.size) : undefined;
-    const side = position?.side;
-    const tradeMargin = this.currPositionTradeMargin ?? this.margin;
-
-    if (args.isLiquidation) {
-      return -Math.abs(tradeMargin);
-    }
-
-    if (avgPrice == null || !(avgPrice > 0) || size == null || !(size > 0) || !side) {
-      console.warn(`[COMB] simulated natural PnL skipped: missing currActivePosition for ${this.symbol}`);
-      return 0;
-    }
-
-    let marketExit: number;
-    try {
-      marketExit = await getLtpOrMarkPrice(this.symbol);
-    } catch (error) {
-      console.warn(`[COMB] simulated natural PnL skipped: failed to fetch LTP/mark for ${this.symbol}`, error);
-      return 0;
-    }
-    if (!Number.isFinite(marketExit) || marketExit <= 0) {
-      console.warn(`[COMB] simulated natural PnL skipped: invalid LTP/mark for ${this.symbol}`);
-      return 0;
-    }
-
-    const exitFill = this.quantizeToTick(marketExit, side === "long" ? "down" : "up");
-    const posForPnl = {
-      avgPrice,
-      size,
-      side,
-    } as IPosition;
-    const gross = calc_UnrealizedPnl(posForPnl, exitFill);
-    const fees = this.estimateRoundTripFees(avgPrice, exitFill, size);
-    return new BigNumber(gross).minus(fees).toNumber();
-  }
-
-  applyEquityDelta(delta: number, source: "natural_close" | "simulated_natural" | "virtual_close"): void {
+  applyEquityDelta(delta: number, source: "natural_close" | "virtual_close"): void {
     if (!this.isEquitySizingEnabled() || this.equity == null) return;
     const previous = this.equity;
     this.equity = new BigNumber(this.equity).plus(delta).toNumber();
@@ -875,10 +832,8 @@ class CombBotInstance {
     );
     const reason =
       source === "virtual_close"
-        ? "virtual close (MARGIN_PERCENT_BASIS=virtual_independent)"
-        : source === "simulated_natural"
-          ? "simulated natural after virtual close (not the exchange virtual-close PnL)"
-          : "natural close";
+        ? "virtual close"
+        : "natural close";
     this.queueMsg(
       `📊 Paper equity updated (MARGIN_TRADE_MODE: percent_balance)\n` +
       `Reason: ${reason}\n` +
@@ -948,6 +903,7 @@ class CombBotInstance {
     this.leverage = newLeverage;
     this.updateCurrStopLossFromPosition();
     this.updateCurrTakeProfitFromPosition();
+    this.updateCurrPartialTakeProfitFromPosition();
     return { appliedOnExchange: applyOnExchangeNow };
   }
 
@@ -975,6 +931,123 @@ class CombBotInstance {
     }
     this.hardTakeProfitPercent = percent;
     this.updateCurrTakeProfitFromPosition();
+  }
+
+  isPartialTakeProfitEnabled(): boolean {
+    return (
+      this.partialTpMinUpnlPercent != null &&
+      this.partialTpMinUpnlPercent > 0 &&
+      this.partialTpAmountPercent != null &&
+      this.partialTpAmountPercent > 0 &&
+      this.partialTpAmountPercent <= 100
+    );
+  }
+
+  /**
+   * Partial TP from entry: price move = (threshold percent / leverage), i.e. percent of margin (ROM).
+   */
+  computePartialTakeProfitPrice(entryFill: number, side: TPositionSide): number | undefined {
+    if (!this.isPartialTakeProfitEnabled()) return undefined;
+    if (!Number.isFinite(entryFill) || !(this.leverage > 0)) return undefined;
+
+    const thresholdFrac = this.partialTpMinUpnlPercent! / 100;
+    const raw =
+      side === "long"
+        ? entryFill * (1 + thresholdFrac / this.leverage)
+        : entryFill * (1 - thresholdFrac / this.leverage);
+    return quantizePriceByPrecision(raw, this.pricePrecision, side === "long" ? "up" : "down");
+  }
+
+  updateCurrPartialTakeProfitFromPosition(): void {
+    const pos = this.currActivePosition;
+    if (!pos || !this.isPartialTakeProfitEnabled()) {
+      this.currPartialTpPrice = undefined;
+      return;
+    }
+    this.currPartialTpPrice = this.computePartialTakeProfitPrice(pos.avgPrice, pos.side);
+  }
+
+  applyPartialTakeProfit(threshold: number, amount: number): void {
+    const enabled =
+      Number.isFinite(threshold) &&
+      threshold > 0 &&
+      Number.isFinite(amount) &&
+      amount > 0 &&
+      amount <= 100;
+    if (!enabled) {
+      this.partialTpMinUpnlPercent = undefined;
+      this.partialTpAmountPercent = undefined;
+      this.currPartialTpPrice = undefined;
+      return;
+    }
+    this.partialTpMinUpnlPercent = threshold;
+    this.partialTpAmountPercent = amount;
+    this.updateCurrPartialTakeProfitFromPosition();
+  }
+
+  /**
+   * Once per position, close `partialTpAmountPercent` of the live size when price reaches the threshold.
+   * Amount 100 closes the whole position through the existing virtual close. The trail stays in place otherwise.
+   */
+  async tryPartialTakeProfit(price: number): Promise<void> {
+    if (!this.isPartialTakeProfitEnabled() || this.partialTpTaken) return;
+    if (this.justManuallyClosedBy || this.isClosingPosition || !this.currActivePosition) return;
+    if (this.currPartialTpPrice == null || !Number.isFinite(price)) return;
+    const position = this.currActivePosition;
+    const hit =
+      position.side === "long"
+        ? price >= this.currPartialTpPrice
+        : price <= this.currPartialTpPrice;
+    if (!hit) return;
+
+    this.partialTpTaken = true;
+    if (this.partialTpAmountPercent! >= 100) {
+      await this.virtualClosePosition("hard_take_profit", price);
+      return;
+    }
+
+    this.isClosingPosition = true;
+    try {
+      const closed = await this.orderExecutor.partialClose(this.partialTpAmountPercent! / 100);
+      const remainFrac = 1 - this.partialTpAmountPercent! / 100;
+      position.size *= remainFrac;
+      position.notional *= remainFrac;
+      position.initialMargin *= remainFrac;
+      if (position.maintenanceMargin != null) position.maintenanceMargin *= remainFrac;
+      if (this.currPositionTradeMargin != null) this.currPositionTradeMargin *= remainFrac;
+
+      const diff = position.side === "long" ? closed.fillPrice - position.avgPrice : position.avgPrice - closed.fillPrice;
+      const gross = diff * closed.closedQty;
+      const fee = Math.abs(closed.fillPrice * closed.closedQty) * (0.05 / 100);
+      const net = new BigNumber(gross).minus(fee).toNumber();
+      this.totalActualCalculatedProfit = new BigNumber(this.totalActualCalculatedProfit).plus(net).toNumber();
+      this.applyEquityDelta(net, "virtual_close");
+
+      const message =
+        `🟣 Partial take profit (${position.side})\n` +
+        `Closed ${this.partialTpAmountPercent}% of size at ${closed.fillPrice}\n` +
+        `Locked: ${net >= 0 ? "🟩" : "🟥"} ${net.toFixed(4)} USDT\n` +
+        `The remaining position stays open.`;
+      this.queueMsgPriority(message);
+      console.log(`[COMB] partial TP symbol=${this.symbol} fill=${closed.fillPrice} qty=${closed.closedQty} net=${net.toFixed(4)}`);
+    } catch (error) {
+      this.partialTpTaken = false;
+      console.error(`[COMB] partial TP failed symbol=${this.symbol}:`, error);
+      this.queueMsgPriority(`Partial take profit failed for ${this.symbol}. It will try again.`);
+    } finally {
+      this.isClosingPosition = false;
+    }
+  }
+
+  formatPartialTakeProfitStatus(pricePrecision?: number): string {
+    if (!this.isPartialTakeProfitEnabled()) return "Partial take profit: disabled";
+    const fd = pricePrecision ?? this.pricePrecision;
+    const pricePart =
+      this.currPartialTpPrice != null
+        ? ` → ${formatEnUsNumber(this.currPartialTpPrice, fd)}`
+        : "";
+    const taken = this.partialTpTaken ? " (already taken)" : "";
+    return `Partial take profit: at ${formatEnUsNumber(this.partialTpMinUpnlPercent!, 4)}% of margin, close ${formatEnUsNumber(this.partialTpAmountPercent!, 4)}% of size${pricePart}${taken}`;
   }
 
   /**
@@ -1388,14 +1461,9 @@ class CombBotInstance {
       }
 
       if (this.isEquitySizingEnabled()) {
-        if (this.marginPercentBasis === "virtual_independent" && hadVirtualClose && this.virtualCloseNetPnl != null) {
+        if (hadVirtualClose && this.virtualCloseNetPnl != null) {
           this.applyEquityDelta(this.virtualCloseNetPnl, "virtual_close");
-        } else if (hadVirtualClose) {
-          const simulatedNatural = await this.computeSimulatedNaturalNetPnl({
-            isLiquidation: _options?.isLiquidation,
-          });
-          this.applyEquityDelta(simulatedNatural, "simulated_natural");
-        } else {
+        } else if (!hadVirtualClose) {
           this.applyEquityDelta(this.lastNetPnl ?? 0, "natural_close");
         }
       } else if (this.isFixedBankrollEnabled() && !this.fixedBankrollPnLBooked) {
@@ -1416,6 +1484,8 @@ class CombBotInstance {
       this.tpPbFixedPrice = undefined;
       this.currStopLossPrice = undefined;
       this.currTakeProfitPrice = undefined;
+      this.currPartialTpPrice = undefined;
+      this.partialTpTaken = false;
       this.resetBadEntryTracking();
 
       if (this.stopIfFixedBankrollBelowMargin()) {

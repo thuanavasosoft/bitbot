@@ -60,7 +60,7 @@ export function buildToolsRcRunRequest(
       inst.marginPercentOfBalance > 0
     ) {
       body.marginPercentOfBalance = Math.min(inst.marginPercentOfBalance, 100);
-      body.marginPercentBasis = inst.marginPercentBasis ?? "natural";
+      body.marginPercentBasis = "virtual_independent";
     }
     const starting =
       (inst.startingBalance != null && inst.startingBalance > 0
@@ -77,6 +77,10 @@ export function buildToolsRcRunRequest(
   }
   if (inst.isHardTakeProfitEnabled() && inst.hardTakeProfitPercent != null) {
     body.takeProfitPercentage = inst.hardTakeProfitPercent;
+  }
+  if (inst.isPartialTakeProfitEnabled()) {
+    body.partialTpMinUpnlPercent = inst.partialTpMinUpnlPercent;
+    body.partialUpnlTpAmountPercent = inst.partialTpAmountPercent;
   }
 
   if (inst.badEntryLongRocHighThreshold != null && inst.badEntryLongRocHighThreshold > 0) {

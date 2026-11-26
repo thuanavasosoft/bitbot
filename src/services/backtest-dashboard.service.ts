@@ -22,6 +22,8 @@ export type TrailMultiplierOptimizationRunCreateBody = {
   startingBalance?: number;
   marginPercentOfBalance?: number;
   marginPercentBasis?: "natural" | "virtual_independent";
+  partialTpMinUpnlPercent?: number;
+  partialUpnlTpAmountPercent?: number;
   stopLossPercentage?: number;
   takeProfitPercentage?: number;
   badEntryLongROCHighThreshold?: number;

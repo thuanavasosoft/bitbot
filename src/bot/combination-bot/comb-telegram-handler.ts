@@ -64,6 +64,7 @@ Leverage: X${this.bot.leverage}
 ${this.bot.formatEquityStatus()}
 ${this.bot.formatMarginStopLossStatus()}
 ${this.bot.formatHardTakeProfitStatus()}
+${this.bot.formatPartialTakeProfitStatus()}
 ${this.bot.formatBadEntryStatus()}
 ${this.bot.formatTrailCutStatus()}
 Buffer: ${this.bot.triggerBufferPercentage}%
