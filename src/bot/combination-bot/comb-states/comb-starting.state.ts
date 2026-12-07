@@ -50,11 +50,16 @@ class CombStartingState {
         this.bot.trailingStopMultiplier = this.bot.currTrailMultiplier;
         const intervalMs = this.bot.updateIntervalMinutes * 60_000;
         const nextOptimizationMs = this.bot.lastOptimizationAtMs + intervalMs + 1000;
+        const scheduleOrigin =
+          this.bot.optimizationLoopStartTimeMs != null
+            ? `\nSchedule origin: ${toIso(this.bot.optimizationLoopStartTimeMs)}\nLast aligned slot: ${toIso(this.bot.lastOptimizationAtMs)}`
+            : "";
         this.bot.queueMsg(
           `🧠 Initial optimization complete\n` +
           `Trailing ATR Length: ${this.bot.trailingAtrLength} (fixed)\n` +
           `Trailing Multiplier: ${this.bot.trailingStopMultiplier}\n` +
-          `Next optimization: ${toIso(nextOptimizationMs)}`
+          `Next optimization: ${toIso(nextOptimizationMs)}` +
+          scheduleOrigin
         );
       }
     }

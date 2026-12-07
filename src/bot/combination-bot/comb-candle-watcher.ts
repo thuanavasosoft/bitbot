@@ -24,11 +24,13 @@ function justManuallyClosedViaLabel(by: JustManuallyClosedBy): string {
     case "minority_prevention":
       return "minority prevention";
     case "bad_signal":
-      return "bad entry (consolidation)";
+      return "bad entry";
     case "hard_take_profit":
       return "hard take profit";
     case "trail_cut":
       return "trail cut";
+    case "skip_virtual_open":
+      return "skip virtual open";
   }
 }
 

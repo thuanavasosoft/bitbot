@@ -15,6 +15,7 @@ import type {
   NewFuturesOrderParams,
   FuturesPositionTrade,
 } from "binance/lib/types/futures";
+import { calc_UnrealizedPnl } from "@/utils/maths.util";
 import type {
   IBalanceInfo,
   ICancelOrderResponse,
@@ -1241,6 +1242,16 @@ class BinanceExchange implements IExchangeInstance {
 
     if (!isClosingOrder || order.orderStatus !== "FILLED") return;
 
+    const lastFilled = Number(order.lastFilledPrice || 0);
+    const average = Number(order.averagePrice || 0);
+    const closePrice = average > 0 ? average : lastFilled > 0 ? lastFilled : meta.avgPrice;
+    const fillBasedPnl = calc_UnrealizedPnl(
+      { ...meta, size: meta.size, side: meta.side, avgPrice: meta.avgPrice } as IPosition,
+      closePrice,
+    );
+    const wsRp = Number(order.realisedProfit || 0);
+    const realizedPnl = Number.isFinite(fillBasedPnl) ? fillBasedPnl : wsRp;
+
     const closedPosition: IPosition = {
       id: positionId,
       symbol: meta.symbol,
@@ -1249,9 +1260,9 @@ class BinanceExchange implements IExchangeInstance {
       notional: meta.notional,
       leverage: meta.leverage,
       unrealizedPnl: 0,
-      realizedPnl: Number(order.realisedProfit || 0),
-      avgPrice: Number(order.averagePrice || order.lastFilledPrice || meta.avgPrice),
-      closePrice: Number(order.averagePrice || order.lastFilledPrice || meta.avgPrice),
+      realizedPnl,
+      avgPrice: meta.avgPrice,
+      closePrice,
       liquidationPrice: meta.liquidationPrice,
       maintenanceMargin: meta.maintenanceMargin,
       initialMargin: meta.initialMargin,
@@ -1392,9 +1403,17 @@ class BinanceExchange implements IExchangeInstance {
 
     if (!relevantTrades.length) return undefined;
 
-    const realizedPnl = relevantTrades.reduce((sum, trade) => sum + Number(trade.realizedPnl || 0), 0);
-    const finalTrade = relevantTrades[relevantTrades.length - 1];
+    const closeSide = meta.side === "long" ? "SELL" : "BUY";
+    const closingTrades = relevantTrades.filter((trade) => String(trade.side).toUpperCase() === closeSide);
+    const fillTrades = closingTrades.length ? closingTrades : relevantTrades;
+    const finalTrade = fillTrades[fillTrades.length - 1];
     const closePrice = Number(finalTrade.price);
+    const fillBasedPnl = calc_UnrealizedPnl(
+      { ...meta, size: meta.size, side: meta.side, avgPrice: meta.avgPrice } as IPosition,
+      closePrice,
+    );
+    const summedPnl = fillTrades.reduce((sum, trade) => sum + Number(trade.realizedPnl || 0), 0);
+    const realizedPnl = Number.isFinite(fillBasedPnl) ? fillBasedPnl : summedPnl;
 
     const closedPosition: IPosition = {
       id: positionId,

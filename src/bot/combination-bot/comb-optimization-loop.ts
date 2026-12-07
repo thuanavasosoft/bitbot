@@ -1,5 +1,5 @@
 import type CombBotInstance from "./comb-bot-instance";
-import { getLtpOrMarkPrice } from "./comb-utils";
+import { getLtpOrMarkPrice, snapCombLastOptimizationToSchedule } from "./comb-utils";
 
 function toIso(ms: number): string {
   return new Date(ms).toISOString();
@@ -12,11 +12,21 @@ class CombOptimizationLoop {
   private sleepWake?: () => void;
   private sleepTimeoutId: ReturnType<typeof setTimeout> | null = null;
 
-  constructor(private bot: CombBotInstance) { }
+  constructor(
+    private bot: CombBotInstance,
+    startTimeMs?: number
+  ) {
+    if (startTimeMs != null && Number.isFinite(startTimeMs) && startTimeMs > 0) {
+      this.bot.optimizationLoopStartTimeMs = Math.floor(startTimeMs / 60_000) * 60_000;
+    }
+  }
 
   start(): void {
     this.abort = false;
     if (this.loopPromise) return;
+    if (this.bot.lastOptimizationAtMs === 0) {
+      snapCombLastOptimizationToSchedule(this.bot);
+    }
     this.loopPromise = this.runLoop();
   }
 

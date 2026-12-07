@@ -82,16 +82,32 @@ export function buildToolsRcRunRequest(
     body.partialTpMinUpnlPercent = inst.partialTpMinUpnlPercent;
     body.partialUpnlTpAmountPercent = inst.partialTpAmountPercent;
   }
-
-  if (inst.badEntryLongRocHighThreshold != null && inst.badEntryLongRocHighThreshold > 0) {
-    body.badEntryLongROCHighThreshold = inst.badEntryLongRocHighThreshold;
-  }
-  if (inst.badEntryShortRocLowThreshold != null && inst.badEntryShortRocLowThreshold !== 0) {
-    // Dashboard accepts either sign; normalize to negative fraction like the UI.
-    body.badEntryShortROCLowThreshold = -Math.abs(inst.badEntryShortRocLowThreshold);
-  }
-  if (inst.badEntryMinUnrealizedPnlPercent != null && Number.isFinite(inst.badEntryMinUnrealizedPnlPercent)) {
-    body.badEntryMinUnrealizedPnlPercent = inst.badEntryMinUnrealizedPnlPercent;
+  if (inst.badEntryFilters.length > 0) {
+    body.badEntryFilters = inst.badEntryFilters.map((filter) => ({
+      kind: filter.kind ?? "combined",
+      action: filter.action,
+      ...(filter.longHighThreshold != null ? { longHighThreshold: filter.longHighThreshold } : {}),
+      ...(filter.shortLowThreshold != null ? { shortLowThreshold: filter.shortLowThreshold } : {}),
+      ...(filter.minSRPct != null ? { minPercent: filter.minSRPct } : {}),
+      ...(filter.maxSRPct != null ? { maxPercent: filter.maxSRPct } : {}),
+      ...(filter.minUnrealizedPnlPercent != null
+        ? { minUnrealizedPnlPercent: filter.minUnrealizedPnlPercent }
+        : {}),
+      ...(filter.action === "virtual_close"
+        ? { requireConsolidation: filter.requireConsolidation !== false }
+        : {}),
+      ...(filter.mfePullbackPercent != null ? { mfePullbackPercent: filter.mfePullbackPercent } : {}),
+    }));
+  } else {
+    if (inst.badEntryLongRocHighThreshold != null && inst.badEntryLongRocHighThreshold > 0) {
+      body.badEntryLongROCHighThreshold = inst.badEntryLongRocHighThreshold;
+    }
+    if (inst.badEntryShortRocLowThreshold != null && inst.badEntryShortRocLowThreshold !== 0) {
+      body.badEntryShortROCLowThreshold = -Math.abs(inst.badEntryShortRocLowThreshold);
+    }
+    if (inst.badEntryMinUnrealizedPnlPercent != null && Number.isFinite(inst.badEntryMinUnrealizedPnlPercent)) {
+      body.badEntryMinUnrealizedPnlPercent = inst.badEntryMinUnrealizedPnlPercent;
+    }
   }
 
   if (inst.isTrailCutEnabled() && inst.trailCutPercent != null) {

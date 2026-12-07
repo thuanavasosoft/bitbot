@@ -195,7 +195,11 @@ Updated: ${new Date(order.updateTs).toISOString()}`;
           return closedPosition;
         }
       }
-      if (this.bot.justManuallyClosedBy === "minority_prevention") {
+      if (
+        this.bot.currActivePosition?.marginMode === "virtual" ||
+        this.bot.justManuallyClosedBy === "minority_prevention" ||
+        this.bot.justManuallyClosedBy === "skip_virtual_open"
+      ) {
         return this.bot.currActivePosition!;
       }
       throw new Error("[COMB] No active position to close");

@@ -1,0 +1,219 @@
+import type { CombBadEntryFilter, CombBadEntryFilterAction, CombSignalResult } from "./comb-types";
+
+export type { CombBadEntryFilter, CombBadEntryFilterAction };
+
+export type CombBadEntryLegacySource = {
+  badEntryFilters?: CombBadEntryFilter[] | null;
+  badEntryLongRocHighThreshold?: number;
+  badEntryShortRocLowThreshold?: number;
+  badEntryMinUnrealizedPnlPercent?: number;
+};
+
+export function filterHasRocThresholds(filter: CombBadEntryFilter): boolean {
+  return (
+    (filter.longHighThreshold != null && Number.isFinite(filter.longHighThreshold)) ||
+    (filter.shortLowThreshold != null && Number.isFinite(filter.shortLowThreshold))
+  );
+}
+
+export function filterHasSrRangeThresholds(filter: CombBadEntryFilter): boolean {
+  return (
+    (filter.minSRPct != null && Number.isFinite(filter.minSRPct)) ||
+    (filter.maxSRPct != null && Number.isFinite(filter.maxSRPct))
+  );
+}
+
+export function filterHasThresholds(filter: CombBadEntryFilter): boolean {
+  return filterHasRocThresholds(filter) || filterHasSrRangeThresholds(filter);
+}
+
+export function entrySrRangePercent(signal: CombSignalResult | null | undefined): number | null {
+  const support = signal?.support;
+  const resistance = signal?.resistance;
+  if (support == null || resistance == null) return null;
+  if (!Number.isFinite(support) || !Number.isFinite(resistance) || support <= 0) return null;
+  const width = resistance - support;
+  if (!Number.isFinite(width) || width < 0) return null;
+  const pct = (width / support) * 100;
+  return Number.isFinite(pct) ? pct : null;
+}
+
+export function rocFilterMatches(
+  filter: CombBadEntryFilter,
+  signal: CombSignalResult,
+  side: "long" | "short",
+): boolean {
+  if (
+    side === "long" &&
+    filter.longHighThreshold != null &&
+    filter.longHighThreshold > 0 &&
+    (signal.roc?.rocHigh ?? 0) > filter.longHighThreshold
+  ) {
+    return true;
+  }
+  if (
+    side === "short" &&
+    filter.shortLowThreshold != null &&
+    (signal.roc?.rocLow ?? 0) < -Math.abs(filter.shortLowThreshold)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+export function srFilterMatches(
+  filter: CombBadEntryFilter,
+  signal: CombSignalResult | null,
+): boolean {
+  if (!filterHasSrRangeThresholds(filter)) return false;
+  const pct = entrySrRangePercent(signal);
+  if (pct == null) return true;
+  if (filter.minSRPct != null && pct < filter.minSRPct) return true;
+  if (filter.maxSRPct != null && pct > filter.maxSRPct) return true;
+  return false;
+}
+
+/** Combined AND: every configured leg must match. */
+export function badEntryFilterMatches(
+  filter: CombBadEntryFilter,
+  signal: CombSignalResult | null | undefined,
+  side: "long" | "short",
+): boolean {
+  if (!signal) return false;
+  const hasRoc = filterHasRocThresholds(filter);
+  const hasSr = filterHasSrRangeThresholds(filter);
+  if (!hasRoc && !hasSr) return false;
+  if (hasRoc && !rocFilterMatches(filter, signal, side)) return false;
+  if (hasSr && !srFilterMatches(filter, signal)) return false;
+  return true;
+}
+
+export function matchingBadEntryFilters(
+  filters: CombBadEntryFilter[],
+  signal: CombSignalResult | null | undefined,
+  side: "long" | "short",
+): CombBadEntryFilter[] {
+  if (!filters.length || !signal) return [];
+  return filters.filter((f) => badEntryFilterMatches(f, signal, side));
+}
+
+export function badEntryMfePullbackFraction(filter: CombBadEntryFilter): number {
+  const p = filter.mfePullbackPercent;
+  if (p == null || !Number.isFinite(p) || p >= 100) return 1;
+  if (p <= 0) return 0;
+  return p / 100;
+}
+
+export function filterVirtualCloseGatePasses(
+  filter: CombBadEntryFilter,
+  unrealizedPnl: number | null,
+  consolidationFromPreviousBar: boolean,
+): boolean {
+  if (filter.action !== "virtual_close") return false;
+  const needConsolidation = filter.requireConsolidation !== false;
+  if (needConsolidation && !consolidationFromPreviousBar) return false;
+  if (filter.minUnrealizedPnlPercent != null) {
+    if (unrealizedPnl == null) return false;
+    if (unrealizedPnl <= filter.minUnrealizedPnlPercent) return false;
+  }
+  return true;
+}
+
+export function resolveCombBadEntryFilters(source: CombBadEntryLegacySource): CombBadEntryFilter[] {
+  if (source.badEntryFilters != null && source.badEntryFilters.length > 0) {
+    return source.badEntryFilters.filter(filterHasThresholds);
+  }
+  const hasRoc =
+    (source.badEntryLongRocHighThreshold != null &&
+      Number.isFinite(source.badEntryLongRocHighThreshold) &&
+      source.badEntryLongRocHighThreshold > 0) ||
+    (source.badEntryShortRocLowThreshold != null &&
+      Number.isFinite(source.badEntryShortRocLowThreshold) &&
+      source.badEntryShortRocLowThreshold !== 0);
+  if (!hasRoc) return [];
+
+  const filter: CombBadEntryFilter = {
+    kind: "combined",
+    action: "virtual_close",
+  };
+  if (
+    source.badEntryLongRocHighThreshold != null &&
+    Number.isFinite(source.badEntryLongRocHighThreshold) &&
+    source.badEntryLongRocHighThreshold > 0
+  ) {
+    filter.longHighThreshold = source.badEntryLongRocHighThreshold;
+  }
+  if (
+    source.badEntryShortRocLowThreshold != null &&
+    Number.isFinite(source.badEntryShortRocLowThreshold) &&
+    source.badEntryShortRocLowThreshold !== 0
+  ) {
+    filter.shortLowThreshold = Math.abs(source.badEntryShortRocLowThreshold);
+  }
+  if (
+    source.badEntryMinUnrealizedPnlPercent != null &&
+    Number.isFinite(source.badEntryMinUnrealizedPnlPercent)
+  ) {
+    filter.minUnrealizedPnlPercent = source.badEntryMinUnrealizedPnlPercent;
+  }
+  return [filter];
+}
+
+export function parseCombBadEntryFiltersJson(raw: string | undefined): CombBadEntryFilter[] | undefined {
+  if (raw == null || raw.trim() === "") return undefined;
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return undefined;
+    const out: CombBadEntryFilter[] = [];
+    for (const item of parsed) {
+      if (!item || typeof item !== "object") continue;
+      const rec = item as Record<string, unknown>;
+      const action = rec.action === "skip_virtual_open" ? "skip_virtual_open" : "virtual_close";
+      const filter: CombBadEntryFilter = { kind: "combined", action };
+      if (typeof rec.longHighThreshold === "number" && Number.isFinite(rec.longHighThreshold)) {
+        filter.longHighThreshold = rec.longHighThreshold;
+      }
+      if (typeof rec.shortLowThreshold === "number" && Number.isFinite(rec.shortLowThreshold)) {
+        filter.shortLowThreshold = rec.shortLowThreshold;
+      }
+      const minSR =
+        typeof rec.minSRPct === "number" && Number.isFinite(rec.minSRPct)
+          ? rec.minSRPct
+          : typeof rec.minPercent === "number" && Number.isFinite(rec.minPercent)
+            ? rec.minPercent
+            : undefined;
+      const maxSR =
+        typeof rec.maxSRPct === "number" && Number.isFinite(rec.maxSRPct)
+          ? rec.maxSRPct
+          : typeof rec.maxPercent === "number" && Number.isFinite(rec.maxPercent)
+            ? rec.maxPercent
+            : undefined;
+      if (minSR != null) filter.minSRPct = minSR;
+      if (maxSR != null) filter.maxSRPct = maxSR;
+      if (typeof rec.minUnrealizedPnlPercent === "number" && Number.isFinite(rec.minUnrealizedPnlPercent)) {
+        filter.minUnrealizedPnlPercent = rec.minUnrealizedPnlPercent;
+      }
+      if (typeof rec.requireConsolidation === "boolean") {
+        filter.requireConsolidation = rec.requireConsolidation;
+      }
+      if (typeof rec.mfePullbackPercent === "number" && Number.isFinite(rec.mfePullbackPercent)) {
+        filter.mfePullbackPercent = rec.mfePullbackPercent;
+      }
+      if (filterHasThresholds(filter)) out.push(filter);
+    }
+    return out;
+  } catch {
+    return undefined;
+  }
+}
+
+export function ensureWorkingFilter(filters: CombBadEntryFilter[]): CombBadEntryFilter {
+  if (filters.length > 0) return filters[0];
+  const created: CombBadEntryFilter = { kind: "combined", action: "virtual_close", requireConsolidation: true };
+  filters.push(created);
+  return created;
+}
+
+export function pruneEmptyFilters(filters: CombBadEntryFilter[]): CombBadEntryFilter[] {
+  return filters.filter(filterHasThresholds);
+}

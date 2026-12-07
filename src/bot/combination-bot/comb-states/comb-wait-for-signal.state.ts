@@ -4,7 +4,7 @@ import { getPositionDetailMsg } from "@/utils/strings.util";
 import BigNumber from "bignumber.js";
 import { EEventBusEventType } from "@/utils/event-bus.util";
 import type CombBotInstance from "../comb-bot-instance";
-import { isCombBadEntrySignal } from "../comb-backtest";
+import { matchingBadEntryFilters } from "../comb-bad-entry-filters";
 
 type EntryGuardResult = {
   allowed: boolean;
@@ -80,6 +80,30 @@ class CombWaitForSignalState {
         posDir = "short";
       }
       if (shouldEnter && posDir) {
+        const entryMatches = matchingBadEntryFilters(
+          this.bot.badEntryFilters,
+          this.bot.lastSignalResult,
+          posDir,
+        );
+        if (entryMatches.some((f) => f.action === "skip_virtual_open")) {
+          this.bot.isOpeningPosition = true;
+          try {
+            const triggerTs = Date.now();
+            const triggerLevel = posDir === "long" ? this.bot.longTrigger : this.bot.shortTrigger;
+            await this.bot.activateDummyPosition({
+              requestedSide: posDir,
+              price,
+              trigger: triggerLevel,
+              triggerTs,
+              closedBy: "skip_virtual_open",
+            });
+            this.bot.lastEntrySignal = this.bot.lastSignalResult;
+            this.bot.stateBus.emit(EEventBusEventType.StateChange);
+          } finally {
+            this.bot.isOpeningPosition = false;
+          }
+          return;
+        }
         this.bot.syncTradeMarginFromEquity();
         if (this.bot.isEquitySizingEnabled() && !(this.bot.margin > 0)) {
           const now = Date.now();
@@ -199,12 +223,11 @@ class CombWaitForSignalState {
           this.bot.entryCandleOpenMs = entryCandleOpenMs;
           this.bot.lastEntryTime = triggerTs;
           this.bot.lastEntrySignal = this.bot.lastSignalResult;
-          this.bot.isBadEntrySignal = isCombBadEntrySignal(
+          this.bot.isBadEntrySignal = matchingBadEntryFilters(
+            this.bot.badEntryFilters,
             this.bot.lastEntrySignal,
             posDir,
-            this.bot.badEntryLongRocHighThreshold,
-            this.bot.badEntryShortRocLowThreshold,
-          );
+          ).some((f) => f.action === "virtual_close");
           this.bot.isConsolidationAfterBreakout = false;
           this.bot.numberOfTrades++;
 

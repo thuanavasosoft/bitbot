@@ -5,6 +5,16 @@ import ExchangeService from "@/services/exchange-service/exchange-service";
 import BigNumber from "bignumber.js";
 import { randomUUID } from "crypto";
 import type { CombState, CombInstanceConfig, CombPnlHistoryPoint, CombInstanceEvent, JustManuallyClosedBy, CombClosedExitReason, CombSignalResult, CombTradeMarginMode, TrailCutMode } from "./comb-types";
+import {
+  type CombBadEntryFilter,
+  type CombBadEntryFilterAction,
+  badEntryMfePullbackFraction,
+  ensureWorkingFilter,
+  filterVirtualCloseGatePasses,
+  matchingBadEntryFilters,
+  pruneEmptyFilters,
+  resolveCombBadEntryFilters,
+} from "./comb-bad-entry-filters";
 import CombOrderWatcher from "./comb-order-watcher";
 import CombCandles from "./comb-candles";
 import CombUtils, { getLtpOrMarkPrice, quantizePriceByPrecision } from "./comb-utils";
@@ -63,7 +73,8 @@ const EXIT_REASON_DISPLAY = new Map<string, string>([
   ["close_command", "close command"],
   ["minority_prevention", "minority prevention"],
   ["margin_stop_loss", "margin stop loss"],
-  ["bad_signal", "bad entry (consolidation)"],
+  ["bad_signal", "bad entry"],
+  ["skip_virtual_open", "skip virtual open"],
   ["hard_take_profit", "hard take profit"],
   ["trail_cut", "trail cut"],
 ]);
@@ -98,6 +109,8 @@ function justManuallyClosedByFromVirtualExitReason(
       return "hard_take_profit";
     case "trail_cut":
       return "trail_cut";
+    case "skip_virtual_open":
+      return "skip_virtual_open";
     case "atr_trailing":
     case "signal_change":
     case "end":
@@ -222,10 +235,12 @@ class CombBotInstance {
   partialTpTaken = false;
   /** Latest breakout signal from the candle watcher (S/R, ROC high/low, consolidation). */
   lastSignalResult: CombSignalResult | null = null;
-  /** Signal snapshot taken at entry; used for bad-entry ROC and consolidation window. */
+  /** Signal snapshot taken at entry; used for bad-entry ROC/SR and consolidation window. */
   lastEntrySignal: CombSignalResult | null = null;
   isBadEntrySignal: boolean = false;
   isConsolidationAfterBreakout: boolean = false;
+  badEntryFilters: CombBadEntryFilter[] = [];
+  /** Synced from the first virtual_close filter for status / tools-rc. */
   badEntryLongRocHighThreshold?: number;
   badEntryShortRocLowThreshold?: number;
   /**
@@ -233,6 +248,10 @@ class CombBotInstance {
    * Undefined = consolidation alone. 0 and negatives are valid thresholds.
    */
   badEntryMinUnrealizedPnlPercent?: number;
+  badEntryCloseArmed = false;
+  /** Max favorable uPnL % of margin from candle extremes, starting 1m after entry. */
+  badEntryMfePercent: number | null = null;
+  badEntryArmedPullbackFracs: number[] = [];
   /** Trail cut percent in (0, 100). Undefined = off. */
   trailCutPercent?: number;
   trailCutMode: TrailCutMode = "extreme";
@@ -255,6 +274,8 @@ class CombBotInstance {
    */
   trailCutArmedFromAdverse = false;
   lastOptimizationAtMs: number = 0;
+  /** Origin of the reoptimization grid. Undefined = schedule from process start. */
+  optimizationLoopStartTimeMs?: number;
   pricePrecision: number = 0;
   tickSize: number = 0;
   symbolInfo?: ISymbolInfo;
@@ -360,6 +381,11 @@ class CombBotInstance {
     this.trailingHighestLookback = config.N_SIGNAL_AND_ATR_LENGTH;
     this.optimizationWindowMinutes = config.OPTIMIZATION_WINDOW_MINUTES;
     this.updateIntervalMinutes = config.UPDATE_INTERVAL_MINUTES;
+    const loopStartMs = config.OPTIMIZATION_LOOP_START_TIME
+      ? Date.parse(config.OPTIMIZATION_LOOP_START_TIME)
+      : NaN;
+    this.optimizationLoopStartTimeMs =
+      Number.isFinite(loopStartMs) && loopStartMs > 0 ? Math.floor(loopStartMs / 60_000) * 60_000 : undefined;
     this.trailBoundStepSize = config.TRAIL_BOUND_STEP_SIZE;
     this.trailMultiplierBounds = { min: config.TRAIL_MULTIPLIER_BOUNDS_MIN, max: config.TRAIL_MULTIPLIER_BOUNDS_MAX };
     this.telegramChatId = config.TELEGRAM_CHAT_ID;
@@ -367,9 +393,10 @@ class CombBotInstance {
     this.hardTakeProfitPercent = config.HARD_TAKE_PROFIT_PCT;
     this.partialTpMinUpnlPercent = config.PARTIAL_TP_MIN_UPNL_PERCENT;
     this.partialTpAmountPercent = config.PARTIAL_TP_AMOUNT_PERCENT;
-    this.badEntryLongRocHighThreshold = config.BAD_ENTRY_LONG_ROC_HIGH_THRESHOLD_PCT;
-    this.badEntryShortRocLowThreshold = config.BAD_ENTRY_SHORT_ROC_LOW_THRESHOLD_PCT;
-    this.badEntryMinUnrealizedPnlPercent = config.BAD_ENTRY_MIN_UNREALIZED_PNL_PERCENT;
+    this.badEntryFilters = resolveCombBadEntryFilters({
+      badEntryFilters: config.BAD_ENTRY_FILTERS,
+    });
+    this.syncBadEntryLegacyFields();
     this.trailCutPercent = config.TRAIL_CUT_PERCENT;
     this.trailCutMode = config.TRAIL_CUT_MODE ?? "extreme";
     this.trailCutStallMinutes = config.TRAIL_CUT_STALL_MINUTES;
@@ -386,7 +413,7 @@ class CombBotInstance {
     this.waitForResolveState = new CombWaitForResolveState(this);
     this.stoppedState = new CombStoppedState(this);
     this.combCandleWatcher = new CombCandleWatcher(this);
-    this.optimizationLoop = new CombOptimizationLoop(this);
+    this.optimizationLoop = new CombOptimizationLoop(this, this.optimizationLoopStartTimeMs);
     this.telegramHandler = new CombTelegramHandler(this);
     this.currentState = this.startingState;
   }
@@ -452,32 +479,37 @@ class CombBotInstance {
   }
 
   isBadEntryCloseEnabled(): boolean {
-    return (
-      (this.badEntryLongRocHighThreshold != null && this.badEntryLongRocHighThreshold > 0) ||
-      (this.badEntryShortRocLowThreshold != null && this.badEntryShortRocLowThreshold > 0)
-    );
+    return this.badEntryFilters.some((f) => f.action === "virtual_close");
+  }
+
+  private syncBadEntryLegacyFields(): void {
+    const close = this.badEntryFilters.find((f) => f.action === "virtual_close") ?? this.badEntryFilters[0];
+    this.badEntryLongRocHighThreshold = close?.longHighThreshold;
+    this.badEntryShortRocLowThreshold = close?.shortLowThreshold;
+    this.badEntryMinUnrealizedPnlPercent = close?.minUnrealizedPnlPercent;
   }
 
   resetBadEntryTracking(): void {
     this.lastEntrySignal = null;
     this.isBadEntrySignal = false;
     this.isConsolidationAfterBreakout = false;
+    this.badEntryCloseArmed = false;
+    this.badEntryMfePercent = null;
+    this.badEntryArmedPullbackFracs = [];
   }
 
   /**
-   * Dashboard `_checkStopBadEntrySignal`: previous bar's consolidation flag, and only
-   * after the just-closed 1m candle open is ≥ entry+60s. Do not call from LTP ticks.
+   * Dashboard `_checkStopBadEntrySignal`: 1m after the entry candle, MFE from high/low,
+   * arm on close gates, close on close fill. Do not call from LTP ticks.
    */
-  shouldCloseBadEntryOnClosedCandle(
-    consolidationFromPreviousBar: boolean,
-    closedCandleOpenMs: number,
-  ): boolean {
+  shouldEvaluateBadEntryOnClosedCandle(closedCandleOpenMs: number): boolean {
     if (!this.isBadEntryCloseEnabled()) return false;
-    if (!this.isBadEntrySignal || !consolidationFromPreviousBar) return false;
+    if (!this.isBadEntrySignal) return false;
     if (this.justManuallyClosedBy || this.isClosingPosition) return false;
     if (!this.currActivePosition) return false;
     if (this.currentState !== this.waitForResolveState) return false;
-    if (!(this.lastEntryTime > 0) || closedCandleOpenMs < this.lastEntryTime + 60_000) return false;
+    const entryOpen = this.entryCandleOpenMs > 0 ? this.entryCandleOpenMs : this.lastEntryTime;
+    if (!(entryOpen > 0) || closedCandleOpenMs < entryOpen + 60_000) return false;
     return true;
   }
 
@@ -485,45 +517,63 @@ class CombBotInstance {
     consolidationFromPreviousBar: boolean,
     closedCandleOpenMs: number,
   ): Promise<void> {
-    if (!this.shouldCloseBadEntryOnClosedCandle(consolidationFromPreviousBar, closedCandleOpenMs)) {
+    if (!this.shouldEvaluateBadEntryOnClosedCandle(closedCandleOpenMs)) {
       return;
     }
     const position = this.currActivePosition;
     if (!position) return;
 
-    const minPnl = this.badEntryMinUnrealizedPnlPercent;
-    let unrealizedPnl: number | null = null;
-    if (minPnl != null) {
-      const closedCandle = this.currCandles.find((candle) => candle.openTime === closedCandleOpenMs);
-      const close = closedCandle?.closePrice;
-      if (close == null || !Number.isFinite(close)) {
-        console.log(
-          `[COMB] badSignal skipped: closed candle missing symbol=${this.symbol} closedCandleOpen=${new Date(closedCandleOpenMs).toISOString()}`
-        );
-        return;
-      }
-      const exitFill = this.quantizeToTick(close, position.side === "long" ? "down" : "up");
-      unrealizedPnl = this.pnlPercentOfMargin(position.side, position.avgPrice, exitFill);
-      if (unrealizedPnl == null || unrealizedPnl <= minPnl) {
-        console.log(
-          `[COMB] badSignal skipped: uPnL=${unrealizedPnl ?? "n/a"} <= min=${minPnl} symbol=${this.symbol} exitFill=${exitFill}`
-        );
-        return;
+    const closedCandle = this.currCandles.find((candle) => candle.openTime === closedCandleOpenMs);
+    const close = closedCandle?.closePrice;
+    if (!closedCandle || close == null || !Number.isFinite(close)) {
+      console.log(
+        `[COMB] badSignal skipped: closed candle missing symbol=${this.symbol} closedCandleOpen=${new Date(closedCandleOpenMs).toISOString()}`
+      );
+      return;
+    }
+    const exitFill = this.quantizeToTick(close, position.side === "long" ? "down" : "up");
+    const unrealizedPnl = this.pnlPercentOfMargin(position.side, position.avgPrice, exitFill);
+    const bestPrice = position.side === "long" ? closedCandle.highPrice : closedCandle.lowPrice;
+    const bestPnl = this.pnlPercentOfMargin(position.side, position.avgPrice, bestPrice);
+    if (bestPnl != null) {
+      this.badEntryMfePercent =
+        this.badEntryMfePercent == null ? bestPnl : Math.max(this.badEntryMfePercent, bestPnl);
+    }
+
+    const closeMatches = matchingBadEntryFilters(
+      this.badEntryFilters,
+      this.lastEntrySignal,
+      position.side,
+    ).filter((f) => f.action === "virtual_close");
+    if (closeMatches.length === 0) return;
+
+    for (const filter of closeMatches) {
+      if (!filterVirtualCloseGatePasses(filter, unrealizedPnl, consolidationFromPreviousBar)) continue;
+      const frac = badEntryMfePullbackFraction(filter);
+      this.badEntryCloseArmed = true;
+      if (!this.badEntryArmedPullbackFracs.includes(frac)) {
+        this.badEntryArmedPullbackFracs.push(frac);
       }
     }
+    if (!this.badEntryCloseArmed || unrealizedPnl == null) return;
+
+    const mfe = this.badEntryMfePercent;
+    const shouldClose = this.badEntryArmedPullbackFracs.some((frac) => {
+      if (frac >= 1) return true;
+      if (mfe == null || !(mfe > 0)) return false;
+      return unrealizedPnl <= mfe * frac;
+    });
+    if (!shouldClose) return;
 
     const side = position.side;
     console.log(
       `[COMB] badSignal candleClose (${side}) symbol=${this.symbol} closedCandleOpen=${new Date(closedCandleOpenMs).toISOString()}` +
-      (unrealizedPnl != null ? ` uPnL=${unrealizedPnl}` : "")
+      ` uPnL=${unrealizedPnl} mfe=${mfe}`
     );
-    const pnlLine =
-      unrealizedPnl != null && minPnl != null
-        ? `\nuPnL at close: ${unrealizedPnl.toFixed(2)}% of margin (min > ${minPnl}%)`
-        : "";
     this.queueMsg(
-      `ℹ️ℹ️ℹ️ Bad entry consolidation triggered at candle close (${side})\n` +
-      `Closed candle open: ${new Date(closedCandleOpenMs).toISOString()}${pnlLine}\n` +
+      `ℹ️ℹ️ℹ️ Bad entry virtual close at candle close (${side})\n` +
+      `Closed candle open: ${new Date(closedCandleOpenMs).toISOString()}\n` +
+      `Close uPnL: ${unrealizedPnl.toFixed(2)}% of margin | MFE: ${mfe != null ? mfe.toFixed(2) : "n/a"}%\n` +
       `${this.formatBadEntryStatus()}`
     );
     await this.virtualClosePosition("bad_signal");
@@ -672,24 +722,33 @@ class CombBotInstance {
   }
 
   formatBadEntryStatus(): string {
-    const minPnl =
-      this.badEntryMinUnrealizedPnlPercent != null
-        ? ` | min uPnL > ${formatEnUsNumber(this.badEntryMinUnrealizedPnlPercent, 4)}% of margin`
-        : "";
-    if (!this.isBadEntryCloseEnabled()) return `Bad-entry close: disabled${minPnl}`;
-    const longPct =
-      this.badEntryLongRocHighThreshold != null
-        ? `${(this.badEntryLongRocHighThreshold * 100)}%`
-        : "off";
-    const shortPct =
-      this.badEntryShortRocLowThreshold != null
-        ? `-${Math.abs(this.badEntryShortRocLowThreshold * 100)}%`
-        : "off";
+    if (!this.badEntryFilters.length) return "Entry filter: disabled";
+    const lines = this.badEntryFilters.map((filter, i) => {
+      const action = filter.action === "skip_virtual_open" ? "skip open" : "virtual close";
+      const bits: string[] = [`#${i + 1} ${action}`];
+      if (filter.longHighThreshold != null && filter.longHighThreshold > 0) {
+        bits.push(`long ROC > ${(filter.longHighThreshold * 100).toFixed(4)}%`);
+      }
+      if (filter.shortLowThreshold != null && filter.shortLowThreshold !== 0) {
+        bits.push(`short ROC < -${(Math.abs(filter.shortLowThreshold) * 100).toFixed(4)}%`);
+      }
+      if (filter.minSRPct != null) bits.push(`SR < ${filter.minSRPct}%`);
+      if (filter.maxSRPct != null) bits.push(`SR > ${filter.maxSRPct}%`);
+      if (filter.action === "virtual_close") {
+        if (filter.minUnrealizedPnlPercent != null) {
+          bits.push(`min close uPnL > ${formatEnUsNumber(filter.minUnrealizedPnlPercent, 4)}%`);
+        }
+        bits.push(filter.requireConsolidation === false ? "no consolidation" : "need consolidation");
+        const pullback = filter.mfePullbackPercent;
+        bits.push(`MFE pullback ${pullback == null ? 100 : pullback}%`);
+      }
+      return bits.join(" | ");
+    });
     const live =
       this.currActivePosition && !this.justManuallyClosedBy
-        ? ` | is currently flagged=${this.isBadEntrySignal ? "yes" : "no"}`
+        ? ` | flagged=${this.isBadEntrySignal ? "yes" : "no"} armed=${this.badEntryCloseArmed ? "yes" : "no"}`
         : "";
-    return `Bad-entry close: long ROC high ${longPct} / short ROC low ${shortPct}${minPnl}${live}`;
+    return `Entry filter: ${lines.join("; ")}${live}`;
   }
 
   private hasRealExchangePosition(): boolean {
@@ -1092,10 +1151,19 @@ class CombBotInstance {
    * 0 or invalid disables that side.
    */
   applyBadEntryRocFilter(longPct: number, shortPct: number): void {
-    this.badEntryLongRocHighThreshold =
-      Number.isFinite(longPct) && longPct > 0 ? longPct / 100 : undefined;
-    this.badEntryShortRocLowThreshold =
-      Number.isFinite(shortPct) && shortPct > 0 ? shortPct / 100 : undefined;
+    const filter = ensureWorkingFilter(this.badEntryFilters);
+    filter.longHighThreshold = Number.isFinite(longPct) && longPct > 0 ? longPct / 100 : undefined;
+    filter.shortLowThreshold = Number.isFinite(shortPct) && shortPct > 0 ? shortPct / 100 : undefined;
+    this.badEntryFilters = pruneEmptyFilters(this.badEntryFilters);
+    this.syncBadEntryLegacyFields();
+  }
+
+  applyBadEntrySrRangeFilter(minSRPct: number | undefined, maxSRPct: number | undefined): void {
+    const filter = ensureWorkingFilter(this.badEntryFilters);
+    filter.minSRPct = minSRPct != null && Number.isFinite(minSRPct) ? minSRPct : undefined;
+    filter.maxSRPct = maxSRPct != null && Number.isFinite(maxSRPct) ? maxSRPct : undefined;
+    this.badEntryFilters = pruneEmptyFilters(this.badEntryFilters);
+    this.syncBadEntryLegacyFields();
   }
 
   /**
@@ -1103,11 +1171,42 @@ class CombBotInstance {
    * Undefined, or a non-finite value, turns the filter off. 0 and negatives stay as thresholds.
    */
   applyBadEntryMinUnrealizedPnlPercent(percent: number | undefined): void {
-    if (percent == null || !Number.isFinite(percent)) {
-      this.badEntryMinUnrealizedPnlPercent = undefined;
-      return;
+    for (const filter of this.badEntryFilters) {
+      if (filter.action !== "virtual_close") continue;
+      if (percent == null || !Number.isFinite(percent)) {
+        delete filter.minUnrealizedPnlPercent;
+      } else {
+        filter.minUnrealizedPnlPercent = percent;
+      }
     }
-    this.badEntryMinUnrealizedPnlPercent = percent;
+    this.syncBadEntryLegacyFields();
+  }
+
+  applyBadEntryMfePullbackPercent(percent: number | undefined): void {
+    for (const filter of this.badEntryFilters) {
+      if (filter.action !== "virtual_close") continue;
+      if (percent == null || !Number.isFinite(percent)) {
+        delete filter.mfePullbackPercent;
+      } else {
+        filter.mfePullbackPercent = Math.min(100, Math.max(0, percent));
+      }
+    }
+    this.syncBadEntryLegacyFields();
+  }
+
+  applyBadEntryRequireConsolidation(required: boolean): void {
+    for (const filter of this.badEntryFilters) {
+      if (filter.action !== "virtual_close") continue;
+      filter.requireConsolidation = required;
+    }
+    this.syncBadEntryLegacyFields();
+  }
+
+  applyBadEntryAction(action: CombBadEntryFilterAction): void {
+    for (const filter of this.badEntryFilters) {
+      filter.action = action;
+    }
+    this.syncBadEntryLegacyFields();
   }
 
   /** Refresh trailing stop levels (if in wait-for-resolve) and send the price chart to the instance channel. */
@@ -1409,7 +1508,13 @@ class CombBotInstance {
       const shouldTrackSlippage = _options?.shouldTrackSlippage ?? !_options?.isLiquidation;
       const realizedPnl = typeof closedPosition.realizedPnl === "number" ? closedPosition.realizedPnl : (closedPosition as any).realizedPnl ?? 0;
 
-      const closedPrice = typeof closedPosition.closePrice === "number" ? closedPosition.closePrice : closedPosition.avgPrice;
+      const fillPrice = this.resolveWsPrice?.price;
+      const closedPrice =
+        typeof fillPrice === "number" && Number.isFinite(fillPrice) && fillPrice > 0
+          ? fillPrice
+          : typeof closedPosition.closePrice === "number"
+            ? closedPosition.closePrice
+            : closedPosition.avgPrice;
       const timeDiffMs = fillTimestamp - triggerTimestamp;
 
       let slippage = 0;
@@ -1454,8 +1559,8 @@ class CombBotInstance {
           entryFillPrice: entryFill?.price ?? (Number.isFinite(activePosition?.avgPrice) ? activePosition!.avgPrice : null),
           exitTimestamp: new Date(fillTimestamp).toISOString(),
           exitTimestampMs: fillTimestamp,
-          exitFillPrice: typeof closedPosition.closePrice === "number" ? closedPosition.closePrice : closedPosition.avgPrice,
-          tradePnL: realizedPnl,
+          exitFillPrice: closedPrice,
+          tradePnL: this.lastNetPnl ?? realizedPnl,
           exitReason,
         });
       }
@@ -1507,11 +1612,21 @@ class CombBotInstance {
     triggerTs?: number;
     activePositionsText?: string;
     blockedReason?: string;
+    /** Why the exchange stay flat. Default minority prevention. */
+    closedBy?: Extract<JustManuallyClosedBy, "minority_prevention" | "skip_virtual_open">;
   }): Promise<void> {
     if (this.currActivePosition) return;
 
     this.syncTradeMarginFromEquity();
-    const { requestedSide, price, trigger, triggerTs, activePositionsText, blockedReason } = args;
+    const {
+      requestedSide,
+      price,
+      trigger,
+      triggerTs,
+      activePositionsText,
+      blockedReason,
+      closedBy = "minority_prevention",
+    } = args;
     const now = new Date();
     const entryMs = triggerTs ?? now.getTime();
     this.entryCandleOpenMs = Math.floor(entryMs / 60_000) * 60_000;
@@ -1549,7 +1664,7 @@ class CombBotInstance {
 
     this.currActivePosition = virtualPosition;
     this.lockCurrPositionTradeMargin();
-    this.justManuallyClosedBy = "minority_prevention";
+    this.justManuallyClosedBy = closedBy;
 
     this.isClosingPosition = false;
     this.isFinalizingPosition = false;
@@ -1589,27 +1704,43 @@ class CombBotInstance {
       exitTimestampMs: now.getTime(),
       exitFillPrice: 0,
       tradePnL: 0,
-      exitReason: "minority_prevention",
+      exitReason: closedBy === "skip_virtual_open" ? "skip_virtual_open" : "minority_prevention",
     });
 
     const instanceLabel = `${this.symbol}`;
     const message =
-      `🛡️ Minority prevention blocked entry and simulated an opened ${requestedSide.toUpperCase()} virtual position\n` +
-      `No exchange order was placed.\n` +
-      `Instance: ${instanceLabel}\n` +
-      `Symbol: ${this.symbol}\n` +
-      `Requested side: ${requestedSide.toUpperCase()}\n` +
-      `Virtual position ID: ${virtualPosition.id}\n` +
-      `Reference price: ${price}\n` +
-      `Simulated avg entry (0.1% adverse slippage): ${entryAvgPrice}\n` +
-      `Trigger: ${trigger ?? "N/A"}\n` +
-      `${activePositionsText ? `Active comb positions: ${activePositionsText}\n` : ""}` +
-      `${blockedReason ? `Reason: ${blockedReason}\n` : ""}` +
-      `State will clear only on trailing stop or re-optimization.`;
+      closedBy === "skip_virtual_open"
+        ? `⏭️ Entry filter skipped the exchange open and simulated an opened ${requestedSide.toUpperCase()} position\n` +
+          `Virtual book is already closed. No exchange order was placed.\n` +
+          `Instance: ${instanceLabel}\n` +
+          `Symbol: ${this.symbol}\n` +
+          `Requested side: ${requestedSide.toUpperCase()}\n` +
+          `Virtual position ID: ${virtualPosition.id}\n` +
+          `Reference price: ${price}\n` +
+          `Simulated avg entry (0.1% adverse slippage): ${entryAvgPrice}\n` +
+          `Trigger: ${trigger ?? "N/A"}\n` +
+          `${this.formatBadEntryStatus()}\n` +
+          `State will clear only on trailing stop or re-optimization.`
+        : `🛡️ Minority prevention blocked entry and simulated an opened ${requestedSide.toUpperCase()} virtual position\n` +
+          `No exchange order was placed.\n` +
+          `Instance: ${instanceLabel}\n` +
+          `Symbol: ${this.symbol}\n` +
+          `Requested side: ${requestedSide.toUpperCase()}\n` +
+          `Virtual position ID: ${virtualPosition.id}\n` +
+          `Reference price: ${price}\n` +
+          `Simulated avg entry (0.1% adverse slippage): ${entryAvgPrice}\n` +
+          `Trigger: ${trigger ?? "N/A"}\n` +
+          `${activePositionsText ? `Active comb positions: ${activePositionsText}\n` : ""}` +
+          `${blockedReason ? `Reason: ${blockedReason}\n` : ""}` +
+          `State will clear only on trailing stop or re-optimization.`;
     this.queueMsg(message);
     this.combinationBot.queueGeneralMessage(`[COMB] ${this.symbol} ${message}`);
   }
 
+  /**
+   * Live execution of a backtest virtual exit. Closes the real exchange position.
+   * Bitbot follows the virtual book. Natural PnL in the backtest is only the counterfactual.
+   */
   async virtualClosePosition(exitReason: CombClosedExitReason, fallbackTriggerPrice?: number): Promise<void> {
     if (this.justManuallyClosedBy) {
       this.queueMsg(`Cannot virtually close position for ${this.symbol}: a position was already closed via ${this.justManuallyClosedBy}. Not doing anything..`);
@@ -1642,9 +1773,15 @@ class CombBotInstance {
       let slippage: number | undefined;
       let timeDiffMs: number | undefined;
       if (trackSlippage) {
-        const closedPrice = typeof closedPosition.closePrice === "number" ? closedPosition.closePrice : closedPosition.avgPrice;
+        const fillPrice = this.resolveWsPrice?.price;
+        const closedPrice =
+          typeof fillPrice === "number" && Number.isFinite(fillPrice) && fillPrice > 0
+            ? fillPrice
+            : typeof closedPosition.closePrice === "number"
+              ? closedPosition.closePrice
+              : closedPosition.avgPrice;
         const fillTimestamp = this.resolveWsPrice?.time?.getTime() ?? closedPosition.updateTime ?? Date.now();
-        const recorded = this.recordCloseSlippage(closedPosition.side, closedPrice, triggerPrice);
+        const recorded = this.recordCloseSlippage(activePosition.side, closedPrice, triggerPrice);
         icon = recorded.icon;
         slippage = recorded.slippage;
         timeDiffMs = fillTimestamp - triggerTs;
@@ -1683,8 +1820,9 @@ class CombBotInstance {
         entryFillPrice: entryFill?.price ?? (Number.isFinite(activePosition.avgPrice) ? activePosition.avgPrice : null),
         exitTimestamp: new Date(closedPosition.updateTime).toISOString(),
         exitTimestampMs: closedPosition.updateTime,
-        exitFillPrice: typeof closedPosition.closePrice === "number" ? closedPosition.closePrice : closedPosition.avgPrice,
-        tradePnL: closedPosition.realizedPnl,
+        exitFillPrice: this.resolveWsPrice?.price
+          ?? (typeof closedPosition.closePrice === "number" ? closedPosition.closePrice : closedPosition.avgPrice),
+        tradePnL: netPnl,
         exitReason,
       });
 

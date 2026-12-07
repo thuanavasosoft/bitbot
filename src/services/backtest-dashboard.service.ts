@@ -23,12 +23,24 @@ export type TrailMultiplierOptimizationRunCreateBody = {
   marginPercentOfBalance?: number;
   marginPercentBasis?: "natural" | "virtual_independent";
   partialTpMinUpnlPercent?: number;
+  partialTpLookbackK?: number;
   partialUpnlTpAmountPercent?: number;
   stopLossPercentage?: number;
   takeProfitPercentage?: number;
   badEntryLongROCHighThreshold?: number;
   badEntryShortROCLowThreshold?: number;
   badEntryMinUnrealizedPnlPercent?: number;
+  badEntryFilters?: Array<{
+    kind?: "roc" | "sr_range" | "combined";
+    action: "virtual_close" | "skip_virtual_open";
+    longHighThreshold?: number;
+    shortLowThreshold?: number;
+    minPercent?: number;
+    maxPercent?: number;
+    minUnrealizedPnlPercent?: number;
+    requireConsolidation?: boolean;
+    mfePullbackPercent?: number;
+  }>;
   trailTightenCutPercent?: number;
   trailTightenCutMode?: "multiplier" | "extreme";
   trailTightenMinMfePercent?: number;

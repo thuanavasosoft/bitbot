@@ -14,6 +14,20 @@ export interface CombState {
 
 export type CombSide = "long" | "short";
 
+export type CombBadEntryFilterAction = "virtual_close" | "skip_virtual_open";
+
+export type CombBadEntryFilter = {
+  kind?: "roc" | "sr_range" | "combined";
+  action: CombBadEntryFilterAction;
+  longHighThreshold?: number;
+  shortLowThreshold?: number;
+  minSRPct?: number;
+  maxSRPct?: number;
+  minUnrealizedPnlPercent?: number;
+  requireConsolidation?: boolean;
+  mfePullbackPercent?: number;
+};
+
 /** How next-entry margin is sized. Distinct from exchange `IPosition.marginMode`. */
 export type CombTradeMarginMode = "percent_balance" | "fixed";
 
@@ -54,11 +68,11 @@ export type CombPnlHistoryPoint = {
   exitTimestampMs: number;
   exitFillPrice: number;
   tradePnL: number;
-  exitReason: "atr_trailing" | "signal_change" | "end" | "liquidation_exit" | "close_command" | "tp_pullback" | "minority_prevention" | "margin_stop_loss" | "bad_signal" | "hard_take_profit" | "trail_cut";
+  exitReason: "atr_trailing" | "signal_change" | "end" | "liquidation_exit" | "close_command" | "tp_pullback" | "minority_prevention" | "margin_stop_loss" | "bad_signal" | "hard_take_profit" | "trail_cut" | "skip_virtual_open";
 };
 
 /** Indicates position was closed but state should be preserved until trailing stop triggers. */
-export type JustManuallyClosedBy = "close_pos" | "tp_pb" | "minority_prevention" | "margin_stop_loss" | "bad_signal" | "hard_take_profit" | "trail_cut";
+export type JustManuallyClosedBy = "close_pos" | "tp_pb" | "minority_prevention" | "margin_stop_loss" | "bad_signal" | "hard_take_profit" | "trail_cut" | "skip_virtual_open";
 
 export type TrailCutMode = "multiplier" | "extreme";
 
@@ -135,6 +149,11 @@ export interface CombInstanceConfig {
   TRIGGER_BUFFER_PERCENTAGE: number;
   N_SIGNAL_AND_ATR_LENGTH: number;
   UPDATE_INTERVAL_MINUTES: number;
+  /**
+   * ISO-8601 origin for the reoptimization grid (e.g. 2026-01-01T00:00:00.000Z).
+   * When set, last/next reopt are aligned as if the loop had been running since this time.
+   */
+  OPTIMIZATION_LOOP_START_TIME?: string;
   OPTIMIZATION_WINDOW_MINUTES: number;
   TRAIL_BOUND_STEP_SIZE: number;
   TRAIL_MULTIPLIER_BOUNDS_MIN: number;
@@ -152,15 +171,8 @@ export interface CombInstanceConfig {
   PARTIAL_TP_MIN_UPNL_PERCENT?: number;
   /** Percent of the unrealized PnL to lock in. 100 closes the whole position. */
   PARTIAL_TP_AMOUNT_PERCENT?: number;
-  /** Long bad-entry if rocHigh exceeds this fraction (e.g. 0.006 = 0.6%). Undefined = disabled. */
-  BAD_ENTRY_LONG_ROC_HIGH_THRESHOLD_PCT?: number;
-  /** Short bad-entry if rocLow is below -abs(this) fraction. Undefined = disabled. */
-  BAD_ENTRY_SHORT_ROC_LOW_THRESHOLD_PCT?: number;
-  /**
-   * Bad-entry close only when candle-close unrealized PnL (% of margin) is above this.
-   * Any finite number, including 0 and negatives. Undefined = consolidation alone.
-   */
-  BAD_ENTRY_MIN_UNREALIZED_PNL_PERCENT?: number;
+  /** Entry filters. ROC thresholds are fractions (0.006 = 0.6%). */
+  BAD_ENTRY_FILTERS?: CombBadEntryFilter[];
   /**
    * Trail cut. Undefined = disabled.
    * Needs a cut percent in (0, 100) and at least one filter.
@@ -184,7 +196,7 @@ export interface IOrderFillUpdate {
   executionPrice: number;
 }
 
-export type CombClosedExitReason = "atr_trailing" | "signal_change" | "end" | "liquidation_exit" | "close_command" | "tp_pullback" | "minority_prevention" | "margin_stop_loss" | "bad_signal" | "hard_take_profit" | "trail_cut";
+export type CombClosedExitReason = "atr_trailing" | "signal_change" | "end" | "liquidation_exit" | "close_command" | "tp_pullback" | "minority_prevention" | "margin_stop_loss" | "bad_signal" | "hard_take_profit" | "trail_cut" | "skip_virtual_open";
 
 /** Event emitted by an instance so the general bot can notify the general channel. */
 export type CombInstanceEvent =

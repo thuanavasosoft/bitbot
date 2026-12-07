@@ -4,8 +4,10 @@ import type { TMOBRunBacktestArgs } from "@/bot/trail-multiplier-optimization-bo
 import { withRetries, isTransientError } from "./comb-retry";
 import BigNumber from "bignumber.js";
 import { formatFeeAwarePnLLine } from "@/utils/strings.util";
+import { calc_UnrealizedPnl } from "@/utils/maths.util";
 import type CombBotInstance from "./comb-bot-instance";
 import type { CombSignalParams } from "./comb-types";
+import type { IPosition } from "@/services/exchange-service/exchange-type";
 
 export const COMB_DEFAULT_SIGNAL_PARAMS: Omit<CombSignalParams, "N"> = {
   atr_len: 14,
@@ -14,6 +16,33 @@ export const COMB_DEFAULT_SIGNAL_PARAMS: Omit<CombSignalParams, "N"> = {
 };
 
 const MS_PER_MINUTE_COMB_OPT = 60_000;
+
+/**
+ * Latest reoptimization slot on the grid `startTime + k * interval`.
+ * If `now` is before `startTime`, returns `startTime - interval` so the next due is `startTime`.
+ */
+export function getLatestCombOptimizationSlotMs(
+  startTimeMs: number,
+  updateIntervalMinutes: number,
+  nowMs: number
+): number | undefined {
+  const intervalMs = updateIntervalMinutes * MS_PER_MINUTE_COMB_OPT;
+  if (!Number.isFinite(startTimeMs) || startTimeMs <= 0 || !Number.isFinite(intervalMs) || intervalMs <= 0) {
+    return undefined;
+  }
+  if (nowMs < startTimeMs) return startTimeMs - intervalMs;
+  const k = Math.floor((nowMs - startTimeMs) / intervalMs);
+  return startTimeMs + k * intervalMs;
+}
+
+/** When an optimization-loop start time is configured, treat last opt as the latest grid slot. */
+export function snapCombLastOptimizationToSchedule(bot: CombBotInstance, nowMs: number = Date.now()): void {
+  const startMs = bot.optimizationLoopStartTimeMs;
+  if (startMs == null || startMs <= 0) return;
+  const slot = getLatestCombOptimizationSlotMs(startMs, bot.updateIntervalMinutes, nowMs);
+  if (slot == null) return;
+  bot.lastOptimizationAtMs = slot;
+}
 
 /**
  * Remaining ms until the next optimization fire. Uses `lastOptimizationAtMs + interval + 1s`, matching
@@ -103,6 +132,7 @@ class CombUtils {
     endFetchCandles.setSeconds(0);
     endFetchCandles.setMilliseconds(0);
     this.bot.lastOptimizationAtMs = endFetchCandles.getTime();
+    snapCombLastOptimizationToSchedule(this.bot, endFetchCandles.getTime());
     const optimizationWindowStartDate = new Date(
       endFetchCandles.getTime() - (this.bot.optimizationWindowMinutes + this.bot.nSignal) * 60 * 1000
     );
@@ -224,13 +254,13 @@ Optimization duration: ${(finishedOptimizationDate.getTime() - startOptimization
   }
 
   /**
-   * Fetches close-order trades from /fapi/v1/userTrades and derives gross PnL + fees.
-   * Returns null when trades unavailable or realizedPnl not present (e.g. non-Binance).
+   * Fetches close-order trades from /fapi/v1/userTrades.
+   * Exchange `realizedPnl` is only a cross-check — calculated PnL uses entry vs fill.
    */
   private async _getPnLAndFeesFromCloseTrades(
     symbol: string,
     clientOrderId: string
-  ): Promise<{ grossPnl: BigNumber; closeFees: BigNumber } | null> {
+  ): Promise<{ exchangeGrossPnl: BigNumber | null; closeFees: BigNumber; vwap: BigNumber | null } | null> {
     const trades = await withRetries(
       () => ExchangeService.getTradeList(symbol, clientOrderId),
       {
@@ -243,18 +273,30 @@ Optimization duration: ${(finishedOptimizationDate.getTime() - startOptimization
       }
     );
     if (!trades?.length) return null;
-    const hasRealizedPnl = trades.some((t) => t.realizedPnl != null);
-    if (!hasRealizedPnl) return null;
 
-    const grossPnl = trades.reduce(
-      (sum, t) => sum.plus(t.realizedPnl ?? 0),
-      new BigNumber(0)
-    );
+    const hasRealizedPnl = trades.some((t) => t.realizedPnl != null);
+    const exchangeGrossPnl = hasRealizedPnl
+      ? trades.reduce((sum, t) => sum.plus(t.realizedPnl ?? 0), new BigNumber(0))
+      : null;
     const closeFees = trades.reduce(
       (sum, t) => sum.plus(t.fee?.amt ?? 0),
       new BigNumber(0)
     );
-    return { grossPnl, closeFees };
+    const qty = trades.reduce((sum, t) => sum.plus(t.quantity ?? 0), new BigNumber(0));
+    const notional = trades.reduce(
+      (sum, t) => sum.plus(new BigNumber(t.price ?? 0).times(t.quantity ?? 0)),
+      new BigNumber(0)
+    );
+    const vwap = qty.gt(0) && notional.isFinite() ? notional.div(qty) : null;
+    return { exchangeGrossPnl, closeFees, vwap };
+  }
+
+  /** Gross PnL from this instance's entry vs the actual close fill (same formula as live uPnL). */
+  private _fillBasedGrossPnl(position: IPosition, exitPrice: number): BigNumber | null {
+    if (!Number.isFinite(exitPrice) || exitPrice <= 0) return null;
+    if (!Number.isFinite(position.avgPrice) || !Number.isFinite(position.size)) return null;
+    const gross = new BigNumber(calc_UnrealizedPnl(position, exitPrice));
+    return gross.isFinite() ? gross : null;
   }
 
   async broadcastToCopyTraders(msg: string): Promise<void> {
@@ -291,24 +333,68 @@ Optimization duration: ${(finishedOptimizationDate.getTime() - startOptimization
 
     let grossPnl: BigNumber;
     let closeFees: BigNumber;
+    let grossSource: "liquidation" | "fill" | "close_trades" | "snapshot";
 
     const fromTrades = this.bot.lastCloseClientOrderId
       ? await this._getPnLAndFeesFromCloseTrades(this.bot.symbol, this.bot.lastCloseClientOrderId)
       : null;
+
+    const wsFill = this.bot.resolveWsPrice?.price;
+    const tradeVwap = fromTrades?.vwap?.toNumber();
+    const exitPrice =
+      typeof wsFill === "number" && Number.isFinite(wsFill) && wsFill > 0
+        ? wsFill
+        : typeof tradeVwap === "number" && Number.isFinite(tradeVwap) && tradeVwap > 0
+          ? tradeVwap
+          : undefined;
+    const position = this.bot.currActivePosition;
+    const fillBasedGross =
+      !_isLiquidated && this.bot.lastCloseClientOrderId && position && exitPrice != null
+        ? this._fillBasedGrossPnl(position, exitPrice)
+        : null;
+
     if (_isLiquidated) {
       grossPnl = new BigNumber(-this.bot.margin); // liquidated position is always negative margin
       closeFees = openFees ?? new BigNumber(0);
-    } else if (fromTrades) {
-      grossPnl = fromTrades.grossPnl;
+      grossSource = "liquidation";
+    } else if (fillBasedGross != null) {
+      grossPnl = fillBasedGross;
+      closeFees = fromTrades?.closeFees
+        ?? (await this._getOrderFees(this.bot.symbol, this.bot.lastCloseClientOrderId))
+        ?? new BigNumber(0);
+      grossSource = "fill";
+    } else if (fromTrades?.exchangeGrossPnl != null) {
+      grossPnl = fromTrades.exchangeGrossPnl;
       closeFees = fromTrades.closeFees;
+      grossSource = "close_trades";
     } else {
       grossPnl = fallbackGrossPnl;
-      closeFees = (await this._getOrderFees(this.bot.symbol, this.bot.lastCloseClientOrderId)) ?? new BigNumber(0);
+      closeFees = fromTrades?.closeFees
+        ?? (await this._getOrderFees(this.bot.symbol, this.bot.lastCloseClientOrderId))
+        ?? new BigNumber(0);
+      grossSource = "snapshot";
     }
 
     const tradeFees = (openFees ?? new BigNumber(0)).plus(closeFees);
     const feeEstimate = tradeFees;
     const netPnl = grossPnl.minus(tradeFees);
+
+    const exchangeGross = fromTrades?.exchangeGrossPnl;
+    const exchangeDiverged =
+      grossSource === "fill" &&
+      exchangeGross != null &&
+      exchangeGross.isFinite() &&
+      exchangeGross.minus(grossPnl).abs().gt(1);
+    if (exchangeDiverged) {
+      const warn =
+        `[COMB] handlePnL fill/exchange mismatch symbol=${this.bot.symbol} ` +
+        `entry=${position?.avgPrice} exit=${exitPrice} side=${position?.side} size=${position?.size} ` +
+        `fillGross=${grossPnl.toFixed(4)} exchangeGross=${exchangeGross!.toFixed(4)} — using fill-based`;
+      console.warn(warn);
+      this.bot.queueMsg(
+        `⚠️ Fill-based PnL used (entry vs close fill). Exchange close-trade realized was ${exchangeGross!.toFixed(4)} USDT.`
+      );
+    }
 
     const normalize = (v: BigNumber) =>
       !v.isFinite() ? undefined : v.abs().lt(1e-8) ? 0 : v.decimalPlaces(6, BigNumber.ROUND_HALF_UP).toNumber();
@@ -344,7 +430,7 @@ Time Diff: ${timeDiffMs}ms
 Price Diff (pips): ${icon} ${slippage}` : ""}`;
 
     console.log(
-      `[COMB] handlePnL symbol=${this.bot.symbol} closedPositionId=${closedPositionId ?? "N/A"} grossPnl=${grossPnl.toFixed(4)} netPnl=${netPnl.toFixed(4)} fees=${tradeFees.toFixed(4)} totalCalculatedProfit=${this.bot.totalActualCalculatedProfit.toFixed(4)}`
+      `[COMB] handlePnL symbol=${this.bot.symbol} closedPositionId=${closedPositionId ?? "N/A"} source=${grossSource} exitPrice=${exitPrice ?? "n/a"} grossPnl=${grossPnl.toFixed(4)} netPnl=${netPnl.toFixed(4)} fees=${tradeFees.toFixed(4)} totalCalculatedProfit=${this.bot.totalActualCalculatedProfit.toFixed(4)}`
     );
     this.bot.queueMsg(msg);
 
