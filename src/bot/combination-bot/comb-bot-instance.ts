@@ -154,7 +154,7 @@ class CombBotInstance {
   trailBoundStepSize: number;
   currCandles: ICandleInfo[] = [];
   trailMultiplierBounds: { min: number; max: number };
-  telegramChatId?: string;
+  telegramChatId: string[] = [];
   stateBus: EventEmitter;
 
   totalActualCalculatedProfit: number = 0;
@@ -388,7 +388,7 @@ class CombBotInstance {
       Number.isFinite(loopStartMs) && loopStartMs > 0 ? Math.floor(loopStartMs / 60_000) * 60_000 : undefined;
     this.trailBoundStepSize = config.TRAIL_BOUND_STEP_SIZE;
     this.trailMultiplierBounds = { min: config.TRAIL_MULTIPLIER_BOUNDS_MIN, max: config.TRAIL_MULTIPLIER_BOUNDS_MAX };
-    this.telegramChatId = config.TELEGRAM_CHAT_ID;
+    this.telegramChatId = config.TELEGRAM_CHAT_ID.map(String).filter((id) => id.trim() !== "");
     this.marginStopLossPercent = config.MARGIN_STOP_LOSS;
     this.hardTakeProfitPercent = config.HARD_TAKE_PROFIT_PCT;
     this.partialTpMinUpnlPercent = config.PARTIAL_TP_MIN_UPNL_PERCENT;

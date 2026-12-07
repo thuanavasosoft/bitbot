@@ -9,6 +9,7 @@ export enum ETGCommand {
 }
 
 type TelegramQueuedItem = { message: string | Buffer };
+export type TelegramChatTarget = string | string[] | undefined;
 
 class TelegramService {
   private static chatId: string;
@@ -33,6 +34,23 @@ class TelegramService {
     return chatId || this.chatId || process.env.TELEGRAM_CHAT_ID!;
   }
 
+  /** Empty array means send nowhere (no fallback). Undefined/empty string falls back to TELEGRAM_CHAT_ID. */
+  private static resolveChatIds(chatId?: TelegramChatTarget): string[] {
+    if (Array.isArray(chatId)) {
+      const seen = new Set<string>();
+      const ids: string[] = [];
+      for (const raw of chatId) {
+        const id = String(raw ?? "").trim();
+        if (!id || seen.has(id)) continue;
+        seen.add(id);
+        ids.push(id);
+      }
+      return ids;
+    }
+    const id = this.resolveChatId(chatId);
+    return id ? [id] : [];
+  }
+
   private static enqueue(chatId: string, item: TelegramQueuedItem, atFront: boolean): void {
     let q = this.queuesByChat.get(chatId);
     if (!q) {
@@ -47,13 +65,17 @@ class TelegramService {
     void this.processChatQueue(chatId);
   }
 
-  static queueMsg(message: string | Buffer, chatId?: string): void {
-    this.enqueue(this.resolveChatId(chatId), { message }, false);
+  static queueMsg(message: string | Buffer, chatId?: TelegramChatTarget): void {
+    for (const id of this.resolveChatIds(chatId)) {
+      this.enqueue(id, { message }, false);
+    }
   }
 
   /** Queue a message at the front so it is sent before other queued messages (higher priority). */
-  static queueMsgPriority(message: string | Buffer, chatId?: string): void {
-    this.enqueue(this.resolveChatId(chatId), { message }, true);
+  static queueMsgPriority(message: string | Buffer, chatId?: TelegramChatTarget): void {
+    for (const id of this.resolveChatIds(chatId)) {
+      this.enqueue(id, { message }, true);
+    }
   }
 
   /** Telegram message length limit. */
@@ -71,10 +93,11 @@ class TelegramService {
    * Queue a long string as multiple priority messages (each under Telegram's limit).
    * Chunks are inserted at the front together so the first part is sent first.
    */
-  static queueMsgLongPriority(message: string, chatId?: string, maxLen: number = this.TG_MAX_MESSAGE_LENGTH): void {
-    const resolvedChatId = chatId || this.chatId || process.env.TELEGRAM_CHAT_ID!;
+  static queueMsgLongPriority(message: string, chatId?: TelegramChatTarget, maxLen: number = this.TG_MAX_MESSAGE_LENGTH): void {
+    const ids = this.resolveChatIds(chatId);
+    if (ids.length === 0) return;
     if (message.length <= maxLen) {
-      this.queueMsgPriority(message, resolvedChatId);
+      this.queueMsgPriority(message, ids);
       return;
     }
     const lines = message.split("\n");
@@ -99,15 +122,18 @@ class TelegramService {
     if (chunk) chunks.push(chunk);
     if (chunks.length === 0) return;
 
-    let q = this.queuesByChat.get(resolvedChatId);
-    if (!q) {
-      q = [];
-      this.queuesByChat.set(resolvedChatId, q);
+    const items = chunks.map((part) => ({ message: part }));
+    for (const resolvedChatId of ids) {
+      let q = this.queuesByChat.get(resolvedChatId);
+      if (!q) {
+        q = [];
+        this.queuesByChat.set(resolvedChatId, q);
+      }
+      // One insert, then start the sender once. Per-chunk unshift starts the
+      // sender on the last chunk before the earlier chunks are queued.
+      q.unshift(...items);
+      void this.processChatQueue(resolvedChatId);
     }
-    // One insert, then start the sender once. Per-chunk unshift starts the
-    // sender on the last chunk before the earlier chunks are queued.
-    q.unshift(...chunks.map((part) => ({ message: part })));
-    void this.processChatQueue(resolvedChatId);
   }
 
   private static parse429RetryAfterMs(error: unknown): number | null {

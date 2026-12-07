@@ -33,6 +33,30 @@ function envStrRequired(key: string): string | undefined {
   return (v !== undefined && v !== "") ? v : undefined;
 }
 
+/** COMB_BOT_GENERAL_CHAT_ID, COMB_BOT_GENERAL_CHAT_ID_1, _2, … (same for COMB_BOT_N_TELEGRAM_CHAT_ID). */
+function collectIndexedEnvChatIds(baseKey: string): string[] {
+  const ids: string[] = [];
+  const seen = new Set<string>();
+  const add = (raw: string | undefined) => {
+    const v = raw?.trim();
+    if (!v || seen.has(v)) return;
+    seen.add(v);
+    ids.push(v);
+  };
+  add(process.env[baseKey]);
+  const indexed: { n: number; value: string }[] = [];
+  const prefix = `${baseKey}_`;
+  for (const [key, value] of Object.entries(process.env)) {
+    if (!key.startsWith(prefix)) continue;
+    const suffix = key.slice(prefix.length);
+    if (!/^\d+$/.test(suffix)) continue;
+    indexed.push({ n: Number(suffix), value: value ?? "" });
+  }
+  indexed.sort((a, b) => a.n - b.n);
+  for (const item of indexed) add(item.value);
+  return ids;
+}
+
 function envBool(key: string, fallback: boolean): boolean {
   const value = process.env[key]?.trim().toLowerCase();
   if (value === undefined || value === "") return fallback;
@@ -164,7 +188,7 @@ const COMB_REQUIRED_KEYS: { env: string; type: "string" | "number" }[] = [
 /**
  * Load config for one combination-bot instance from env.
  * All COMB_BOT_N_* values above are required. If any is missing or invalid, sends message to Telegram and exits.
- * Optional: COMB_BOT_N_TELEGRAM_CHAT_ID (per-bot channel).
+ * Optional extras: COMB_BOT_N_TELEGRAM_CHAT_ID_1, _2, … (same messages, extra chats).
  */
 function loadCombConfigForBot(botIndex: number): CombInstanceConfig {
   const prefix = `COMB_BOT_${botIndex}_`;
@@ -188,7 +212,7 @@ function loadCombConfigForBot(botIndex: number): CombInstanceConfig {
     process.exit(1);
   }
 
-  const telegramChatId = envStrRequired(prefix + "TELEGRAM_CHAT_ID") || undefined;
+  const telegramChatIds = collectIndexedEnvChatIds(prefix + "TELEGRAM_CHAT_ID");
   const marginStopLossRaw = envNumRequired(prefix + "MARGIN_STOP_LOSS");
   const marginStopLoss =
     marginStopLossRaw !== undefined && Number.isFinite(marginStopLossRaw) && marginStopLossRaw > 0
@@ -253,7 +277,7 @@ function loadCombConfigForBot(botIndex: number): CombInstanceConfig {
   }
   return {
     ...config,
-    TELEGRAM_CHAT_ID: telegramChatId,
+    TELEGRAM_CHAT_ID: telegramChatIds,
     MARGIN_STOP_LOSS: marginStopLoss,
     HARD_TAKE_PROFIT_PCT: hardTakeProfit,
     PARTIAL_TP_MIN_UPNL_PERCENT: partialTpEnabled ? partialTpMinUpnl : undefined,
@@ -280,7 +304,7 @@ function discoverCombBotCount(): number {
 
 /**
  * Combination bot: multiple instances (BOT_1, BOT_2, ...), each with own symbol, params, and Telegram channel.
- * COMB_BOT_GENERAL_CHAT_ID: optional general channel for status (e.g. how many bots running).
+ * COMB_BOT_GENERAL_CHAT_ID[+_N]: optional general channel(s) for status (e.g. how many bots running).
  * All logic lives in combination-bot folder; no imports from other bots.
  */
 class CombinationBot {
@@ -337,7 +361,8 @@ class CombinationBot {
   private chatIdToInstance: Map<string, CombBotInstance> = new Map();
   private instanceTransitionMutexes: Map<CombBotInstance, AsyncMutex> = new Map();
   private minorityPreventionEntryMutex = new AsyncMutex();
-  generalChatId: string | undefined = envStrRequired("COMB_BOT_GENERAL_CHAT_ID");
+  generalChatId: string[] = collectIndexedEnvChatIds("COMB_BOT_GENERAL_CHAT_ID");
+  private generalChatIdSet = new Set(this.generalChatId.map(String));
   /** Account total USDT balance (free + frozen) when the general bot run started (for wallet delta). */
   private startQuoteBalanceBn?: BigNumber;
 
@@ -368,8 +393,8 @@ class CombinationBot {
     instance.onInstanceEvent = (event) => this.handleInstanceEvent(botIndex, instance, event);
     instance.onGeneralInfoMessage = (msg) =>
       this.queueGeneralMessage(`[COMB] BOT_${botIndex} (${instance.symbol}) ${msg}`);
-    if (instance.telegramChatId) {
-      this.chatIdToInstance.set(String(instance.telegramChatId), instance);
+    for (const id of instance.telegramChatId) {
+      this.chatIdToInstance.set(String(id), instance);
     }
 
     const mutex = new AsyncMutex();
@@ -440,9 +465,9 @@ class CombinationBot {
     }
   }
 
-  /** Send a message to the general combination-bot channel (if COMB_BOT_GENERAL_CHAT_ID is set). Top priority in the queue. */
+  /** Send a message to every general combination-bot channel. Top priority in the queue. */
   queueGeneralMessage(message: string): void {
-    if (this.generalChatId) {
+    if (this.generalChatId.length > 0) {
       TelegramService.queueMsgLongPriority(message, this.generalChatId);
     }
   }
@@ -902,7 +927,7 @@ class CombinationBot {
   }
 
   private isGeneralChat(chatId: string | number): boolean {
-    return !!this.generalChatId && String(chatId) === String(this.generalChatId);
+    return this.generalChatIdSet.has(String(chatId));
   }
 
   private findInstanceBySymbol(symbol: string): CombBotInstance | undefined {
@@ -976,7 +1001,7 @@ class CombinationBot {
       TelegramService.queueMsgPriority(`Symbol ${symbol} already exists.`, this.generalChatId);
       return;
     }
-    if (String(telegramChatId) === String(this.generalChatId)) {
+    if (this.isGeneralChat(telegramChatId)) {
       TelegramService.queueMsgPriority("telegramChatID cannot be the general channel chat ID.", this.generalChatId);
       return;
     }
@@ -1017,7 +1042,7 @@ class CombinationBot {
       TRAIL_BOUND_STEP_SIZE: defaults.trailBoundStepSize,
       TRAIL_MULTIPLIER_BOUNDS_MIN: minTrailMultiplier,
       TRAIL_MULTIPLIER_BOUNDS_MAX: maxTrailMultiplier,
-      TELEGRAM_CHAT_ID: telegramChatId,
+      TELEGRAM_CHAT_ID: [telegramChatId],
       MARGIN_STOP_LOSS: stopLoss && stopLoss > 0 ? stopLoss : undefined,
       HARD_TAKE_PROFIT_PCT: hardTakeProfit && hardTakeProfit > 0 ? hardTakeProfit : undefined,
       PARTIAL_TP_MIN_UPNL_PERCENT: defaults.partialTpMinUpnlPercent,
@@ -1158,8 +1183,8 @@ class CombinationBot {
 
   private detachInstance(instance: CombBotInstance): void {
     this.instances = this.instances.filter((item) => item !== instance);
-    if (instance.telegramChatId) {
-      this.chatIdToInstance.delete(String(instance.telegramChatId));
+    for (const id of instance.telegramChatId) {
+      this.chatIdToInstance.delete(String(id));
     }
     this.instanceTransitionMutexes.delete(instance);
     instance.disposeRuntimeResources();
@@ -1231,7 +1256,7 @@ class CombinationBot {
     TelegramService.appendTgCmdHandler(ETGCommand.Help, async (ctx) => {
       const chatId = ctx.chat?.id;
       if (chatId === undefined) return;
-      if (this.generalChatId && String(chatId) === String(this.generalChatId)) {
+      if (this.isGeneralChat(chatId)) {
         TelegramService.queueMsgLongPriority(this.getHelpMessage({ scope: "general" }), this.generalChatId);
         return;
       }
@@ -1246,7 +1271,7 @@ class CombinationBot {
     TelegramService.appendTgCmdHandler(ETGCommand.FullUpdate, async (ctx) => {
       const chatId = ctx.chat?.id;
       if (chatId === undefined) return;
-      if (this.generalChatId && String(chatId) === String(this.generalChatId)) {
+      if (this.isGeneralChat(chatId)) {
         try {
           const msg = await this.getGeneralFullUpdateMessage();
           TelegramService.queueMsgLongPriority(msg, this.generalChatId);
@@ -1323,7 +1348,7 @@ class CombinationBot {
     TelegramService.appendTgCmdHandler("pnl_graph", async (ctx) => {
       const chatId = ctx.chat?.id;
       if (chatId === undefined) return;
-      if (this.generalChatId && String(chatId) === String(this.generalChatId)) {
+      if (this.isGeneralChat(chatId)) {
         await this.handleGeneralPnlGraph();
         return;
       }
@@ -1347,7 +1372,7 @@ class CombinationBot {
       const rawText = ctx.text || "";
       const parts = rawText.trim().split(/\s+/).filter(Boolean);
 
-      if (this.generalChatId && String(chatId) === String(this.generalChatId)) {
+      if (this.isGeneralChat(chatId)) {
         // General channel: /temp_tm all|{SYMBOL} {value}
         const target = parts[1];
         const valueStr = parts[2];
@@ -1511,7 +1536,7 @@ class CombinationBot {
       const rawText = ctx.text || "";
       const parts = rawText.trim().split(/\s+/).filter(Boolean);
 
-      if (this.generalChatId && String(chatId) === String(this.generalChatId)) {
+      if (this.isGeneralChat(chatId)) {
         const target = parts[1];
         const valueStr = parts[2];
         if (!target || !valueStr) {
@@ -1598,7 +1623,7 @@ class CombinationBot {
         "  The symbol stops when the balance falls below the next-entry size.\n" +
         "  Example: /set_margin BTCUSDT fixed 150 → balance cap 1500.";
 
-      if (!this.generalChatId || String(chatId) !== String(this.generalChatId)) {
+      if (!this.isGeneralChat(chatId)) {
         TelegramService.queueMsgPriority(
           "Use /set_margin in the general channel (not this instance chat).\n" + setMarginUsage,
           String(chatId)
@@ -1724,7 +1749,7 @@ class CombinationBot {
       const rawText = ctx.text || "";
       const parts = rawText.trim().split(/\s+/).filter(Boolean);
 
-      if (!this.generalChatId || String(chatId) !== String(this.generalChatId)) {
+      if (!this.isGeneralChat(chatId)) {
         TelegramService.queueMsgPriority("Use /set_leverage in the general channel.", String(chatId));
         return;
       }
@@ -1817,7 +1842,7 @@ class CombinationBot {
       const rawText = ctx.text || "";
       const parts = rawText.trim().split(/\s+/).filter(Boolean);
 
-      if (!this.generalChatId || String(chatId) !== String(this.generalChatId)) {
+      if (!this.isGeneralChat(chatId)) {
         TelegramService.queueMsgPriority("Use /set_sl in the general channel.", String(chatId));
         return;
       }
@@ -1891,7 +1916,7 @@ class CombinationBot {
       const parts = rawText.trim().split(/\s+/).filter(Boolean);
       const cmd = (parts[0] || "/set_tp").replace(/^\//, "").toLowerCase();
 
-      if (!this.generalChatId || String(chatId) !== String(this.generalChatId)) {
+      if (!this.isGeneralChat(chatId)) {
         TelegramService.queueMsgPriority(`Use /${cmd} in the general channel.`, String(chatId));
         return;
       }
@@ -1965,7 +1990,7 @@ class CombinationBot {
       if (chatId === undefined) return;
       const parts = (ctx.text || "").trim().split(/\s+/).filter(Boolean);
 
-      if (!this.generalChatId || String(chatId) !== String(this.generalChatId)) {
+      if (!this.isGeneralChat(chatId)) {
         TelegramService.queueMsgPriority("Use /set_partial_tp in the general channel.", String(chatId));
         return;
       }
@@ -2051,7 +2076,7 @@ class CombinationBot {
       const rawText = ctx.text || "";
       const parts = rawText.trim().split(/\s+/).filter(Boolean);
 
-      if (!this.generalChatId || String(chatId) !== String(this.generalChatId)) {
+      if (!this.isGeneralChat(chatId)) {
         TelegramService.queueMsgPriority("Use /set_roc_filter in the general channel.", String(chatId));
         return;
       }
@@ -2114,7 +2139,7 @@ class CombinationBot {
       const usage =
         "Usage: /set_bad_entry_min_pnl all {percent|off} or /set_bad_entry_min_pnl {SYMBOL} {percent|off} (e.g. /set_bad_entry_min_pnl all 10). off = consolidation alone. 0 means only when uPnL is positive. Negatives are allowed.";
 
-      if (!this.generalChatId || String(chatId) !== String(this.generalChatId)) {
+      if (!this.isGeneralChat(chatId)) {
         TelegramService.queueMsgPriority("Use /set_bad_entry_min_pnl in the general channel.", String(chatId));
         return;
       }
@@ -2198,7 +2223,7 @@ class CombinationBot {
       const parts = (ctx.text || "").trim().split(/\s+/).filter(Boolean);
       const usage =
         "Usage: /set_sr_range_filter all|{SYMBOL} {min|off} {max|off} (e.g. /set_sr_range_filter all 0.5 2).";
-      if (!this.generalChatId || String(chatId) !== String(this.generalChatId)) {
+      if (!this.isGeneralChat(chatId)) {
         TelegramService.queueMsgPriority("Use /set_sr_range_filter in the general channel.", String(chatId));
         return;
       }
@@ -2237,7 +2262,7 @@ class CombinationBot {
       if (chatId === undefined) return;
       const parts = (ctx.text || "").trim().split(/\s+/).filter(Boolean);
       const usage = "Usage: /set_mfe_pullback all|{SYMBOL} {percent} (0–100).";
-      if (!this.generalChatId || String(chatId) !== String(this.generalChatId)) {
+      if (!this.isGeneralChat(chatId)) {
         TelegramService.queueMsgPriority("Use /set_mfe_pullback in the general channel.", String(chatId));
         return;
       }
@@ -2259,7 +2284,7 @@ class CombinationBot {
       if (chatId === undefined) return;
       const parts = (ctx.text || "").trim().split(/\s+/).filter(Boolean);
       const usage = "Usage: /set_entry_filter_action all|{SYMBOL} virtual_close|skip_virtual_open";
-      if (!this.generalChatId || String(chatId) !== String(this.generalChatId)) {
+      if (!this.isGeneralChat(chatId)) {
         TelegramService.queueMsgPriority("Use /set_entry_filter_action in the general channel.", String(chatId));
         return;
       }
@@ -2284,7 +2309,7 @@ class CombinationBot {
       if (chatId === undefined) return;
       const parts = (ctx.text || "").trim().split(/\s+/).filter(Boolean);
       const usage = "Usage: /set_entry_filter_consolidation all|{SYMBOL} on|off";
-      if (!this.generalChatId || String(chatId) !== String(this.generalChatId)) {
+      if (!this.isGeneralChat(chatId)) {
         TelegramService.queueMsgPriority("Use /set_entry_filter_consolidation in the general channel.", String(chatId));
         return;
       }
@@ -2312,7 +2337,7 @@ class CombinationBot {
         "/update_trail_cut all off turns trail cut off.\n" +
         "Example: /update_trail_cut all lock 95 80 60 -0.1";
 
-      if (!this.generalChatId || String(chatId) !== String(this.generalChatId)) {
+      if (!this.isGeneralChat(chatId)) {
         TelegramService.queueMsgPriority("Use /update_trail_cut in the general channel.", String(chatId));
         return;
       }
@@ -2412,7 +2437,7 @@ class CombinationBot {
       const target = parts[1];
 
       // Instance channel: /close_pos (no args) closes this instance
-      if (!this.generalChatId || String(chatId) !== String(this.generalChatId)) {
+      if (!this.isGeneralChat(chatId)) {
         const bot = this.getInstanceByChatId(chatId);
         if (!bot) {
           TelegramService.queueMsg("Unknown channel.", String(chatId));
@@ -2457,7 +2482,7 @@ class CombinationBot {
     TelegramService.appendTgCmdHandler("un_pnl", async (ctx) => {
       const chatId = ctx.chat?.id;
       if (chatId === undefined) return;
-      if (!this.generalChatId || String(chatId) !== String(this.generalChatId)) {
+      if (!this.isGeneralChat(chatId)) {
         TelegramService.queueMsgPriority("Use /un_pnl in the general channel.", String(chatId));
         return;
       }
@@ -2513,7 +2538,7 @@ class CombinationBot {
     TelegramService.appendTgCmdHandler("reopt_ls", async (ctx) => {
       const chatId = ctx.chat?.id;
       if (chatId === undefined) return;
-      if (!this.generalChatId || String(chatId) !== String(this.generalChatId)) {
+      if (!this.isGeneralChat(chatId)) {
         TelegramService.queueMsgPriority("Use /reopt_ls in the general channel.", String(chatId));
         return;
       }

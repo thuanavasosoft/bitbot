@@ -158,7 +158,8 @@ export interface CombInstanceConfig {
   TRAIL_BOUND_STEP_SIZE: number;
   TRAIL_MULTIPLIER_BOUNDS_MIN: number;
   TRAIL_MULTIPLIER_BOUNDS_MAX: number;
-  TELEGRAM_CHAT_ID: string;
+  /** Primary plus optional COMB_BOT_N_TELEGRAM_CHAT_ID_1, _2, … */
+  TELEGRAM_CHAT_ID: string[];
   /** Max loss as % of margin (ROM), same semantics as dashboard stopLossPercentage. Undefined = disabled. */
   MARGIN_STOP_LOSS?: number;
   /** Hard take profit as % of margin (ROM), same semantics as dashboard takeProfitPercentage. Undefined = disabled. */
