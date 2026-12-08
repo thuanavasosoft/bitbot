@@ -1535,11 +1535,11 @@ class CombBotInstance {
           naturalPnl != null
             ? `\n${pnlSignIcon(virtualPnl)} Virtual PnL: ${virtualPnl.toFixed(4)} USDT` +
               `\n${pnlSignIcon(naturalPnl)} Natural PnL (counterfactual @ ${naturalMark}): ${naturalPnl.toFixed(4)} USDT` +
-              `\n${pnlSignIcon(naturalPnl - virtualPnl)} Delta (natural − virtual): ${(naturalPnl - virtualPnl).toFixed(4)} USDT`
+              `\n${pnlSignIcon(virtualPnl - naturalPnl)} Delta (virtual − natural): ${(virtualPnl - naturalPnl).toFixed(4)} USDT`
             : "";
         if (naturalPnl != null) {
           console.log(
-            `[COMB] finalizeClosedPosition virtual vs natural symbol=${this.symbol} positionId=${closedPosition.id} virtualPnl=${virtualPnl.toFixed(4)} naturalPnl=${naturalPnl.toFixed(4)} delta=${(naturalPnl - virtualPnl).toFixed(4)} naturalMark=${naturalMark}`
+            `[COMB] finalizeClosedPosition virtual vs natural symbol=${this.symbol} positionId=${closedPosition.id} virtualPnl=${virtualPnl.toFixed(4)} naturalPnl=${naturalPnl.toFixed(4)} delta=${(virtualPnl - naturalPnl).toFixed(4)} naturalMark=${naturalMark}`
           );
         }
         this.queueMsg(
