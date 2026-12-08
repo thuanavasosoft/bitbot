@@ -43,6 +43,10 @@ function formatApproxPnlUsdt(pnl: number): string {
   return `${icon} ${pnl.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })} USDT`;
 }
 
+function pnlSignIcon(pnl: number): string {
+  return pnl >= 0 ? "🟩" : "🟥";
+}
+
 /** Adverse market exit: long sells ~0.1% below TP; short buys ~0.1% above TP. */
 const TP_PB_EXIT_SLIPPAGE_FRAC = 0.001;
 
@@ -1482,12 +1486,10 @@ class CombBotInstance {
       const exitReason = _options?.exitReason ?? "signal_change";
       const exitReasonDisplay = formatExitReasonDisplay(exitReason);
 
-      if (this.justManuallyClosedBy) {
+      const closedVia = this.justManuallyClosedBy;
+      if (closedVia) {
         console.log(
-          `[COMB] finalizeClosedPosition: position ${closedPosition.id} already recorded (via ${this.justManuallyClosedBy}). Skipping duplicate PnL/slippage/history.`
-        );
-        this.queueMsg(
-          `⏭️ Position ${closedPosition.id} was already closed (via ${this.justManuallyClosedBy}) and PnL recorded. Skipping duplicate update, clearing state only.`
+          `[COMB] finalizeClosedPosition: position ${closedPosition.id} already recorded (via ${closedVia}). Skipping duplicate PnL/slippage/history.`
         );
         this.onGeneralInfoMessage?.(
           `has cleared its position due to ${exitReasonDisplay}. The instance can enter a new position again.`
@@ -1516,6 +1518,35 @@ class CombBotInstance {
             ? closedPosition.closePrice
             : closedPosition.avgPrice;
       const timeDiffMs = fillTimestamp - triggerTimestamp;
+
+      if (closedVia) {
+        const skippedOpen = closedVia === "minority_prevention" || closedVia === "skip_virtual_open";
+        const virtualPnl = this.virtualCloseNetPnl ?? (skippedOpen ? 0 : this.lastNetPnl ?? 0);
+        const naturalMark = this.getCloseSlippageTriggerPrice(exitReason, _options?.triggerPrice) ?? closedPrice;
+        const naturalGross =
+          activePosition != null && Number.isFinite(naturalMark) && naturalMark > 0
+            ? calc_UnrealizedPnl(activePosition, naturalMark)
+            : null;
+        const fees =
+          this.virtualCloseNetPnl != null && this.lastFeeEstimate != null ? this.lastFeeEstimate : 0;
+        const naturalPnl =
+          naturalGross != null && Number.isFinite(naturalGross) ? naturalGross - fees : null;
+        const deltaLines =
+          naturalPnl != null
+            ? `\n${pnlSignIcon(virtualPnl)} Virtual PnL: ${virtualPnl.toFixed(4)} USDT` +
+              `\n${pnlSignIcon(naturalPnl)} Natural PnL (counterfactual @ ${naturalMark}): ${naturalPnl.toFixed(4)} USDT` +
+              `\n${pnlSignIcon(naturalPnl - virtualPnl)} Delta (natural − virtual): ${(naturalPnl - virtualPnl).toFixed(4)} USDT`
+            : "";
+        if (naturalPnl != null) {
+          console.log(
+            `[COMB] finalizeClosedPosition virtual vs natural symbol=${this.symbol} positionId=${closedPosition.id} virtualPnl=${virtualPnl.toFixed(4)} naturalPnl=${naturalPnl.toFixed(4)} delta=${(naturalPnl - virtualPnl).toFixed(4)} naturalMark=${naturalMark}`
+          );
+        }
+        this.queueMsg(
+          `⏭️ Position ${closedPosition.id} was already closed (via ${closedVia}) and PnL recorded. Skipping duplicate update, clearing state only.` +
+            deltaLines
+        );
+      }
 
       let slippage = 0;
       let icon = "🟩";
