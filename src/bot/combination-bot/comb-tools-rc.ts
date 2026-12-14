@@ -83,16 +83,14 @@ export function buildToolsRcRunRequest(
   if (inst.isHardTakeProfitEnabled() && inst.hardTakeProfitPercent != null) {
     body.takeProfitPercentage = inst.hardTakeProfitPercent;
   }
-  if (inst.isPartialTakeProfitEnabled()) {
-    body.partialTpMinUpnlPercent = inst.partialTpMinUpnlPercent;
-    body.partialUpnlTpAmountPercent = inst.partialTpAmountPercent;
-  }
   if (inst.badEntryFilters.length > 0) {
     body.badEntryFilters = inst.badEntryFilters.map((filter) => ({
       kind: filter.kind ?? "combined",
       action: filter.action,
       ...(filter.longHighThreshold != null ? { longHighThreshold: filter.longHighThreshold } : {}),
+      ...(filter.longHighMinThreshold != null ? { longHighMinThreshold: filter.longHighMinThreshold } : {}),
       ...(filter.shortLowThreshold != null ? { shortLowThreshold: filter.shortLowThreshold } : {}),
+      ...(filter.shortLowMinThreshold != null ? { shortLowMinThreshold: filter.shortLowMinThreshold } : {}),
       ...(filter.minSRPct != null ? { minPercent: filter.minSRPct } : {}),
       ...(filter.maxSRPct != null ? { maxPercent: filter.maxSRPct } : {}),
       ...(filter.minUnrealizedPnlPercent != null

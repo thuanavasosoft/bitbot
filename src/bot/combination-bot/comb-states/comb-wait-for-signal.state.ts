@@ -218,8 +218,7 @@ class CombWaitForSignalState {
           this.bot.tpPbFixedPrice = undefined;
           this.bot.updateCurrStopLossFromPosition();
           this.bot.updateCurrTakeProfitFromPosition();
-          this.bot.partialTpTaken = false;
-          this.bot.updateCurrPartialTakeProfitFromPosition();
+          this.bot.beginPartialCycle(position.avgPrice);
           this.bot.entryCandleOpenMs = entryCandleOpenMs;
           this.bot.lastEntryTime = triggerTs;
           this.bot.lastEntrySignal = this.bot.lastSignalResult;

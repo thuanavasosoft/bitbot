@@ -168,13 +168,13 @@ class CombCandleWatcher {
 
       let partialTpLevel: { price: number; amount: number } | null = null;
       if (
-        this.bot.currPartialTpPrice != null &&
+        this.bot.currPartialReaddPrice != null &&
         this.bot.isPartialTakeProfitEnabled() &&
         this.bot.currActivePosition &&
-        !this.bot.partialTpTaken
+        this.bot.partialReaddArmed
       ) {
         partialTpLevel = {
-          price: this.bot.currPartialTpPrice,
+          price: this.bot.currPartialReaddPrice,
           amount: this.bot.partialTpAmountPercent ?? 0,
         };
       }
@@ -319,12 +319,14 @@ class CombCandleWatcher {
           const minuteStartMs = Math.floor(Date.now() / 60_000) * 60_000;
           const closedCandleOpenMs = minuteStartMs - 60_000;
           const consolidationFromPreviousBar = this.bot.isConsolidationAfterBreakout;
+          const signalForPartial = this.bot.lastSignalResult;
           await this.refreshChart();
           if (this.bot.isStopped) break;
           await this.bot.closeBadEntryIfNeededOnCandleClose(
             consolidationFromPreviousBar,
             closedCandleOpenMs,
           );
+          await this.bot.checkSrRocPartialCycleOnCandleClose(closedCandleOpenMs, signalForPartial);
           await this.bot.closeAtrTrailIfNeededOnCandleClose();
 
           const nowMs = Date.now();

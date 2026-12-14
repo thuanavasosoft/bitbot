@@ -223,12 +223,11 @@ function loadCombConfigForBot(botIndex: number): CombInstanceConfig {
     hardTakeProfitRaw !== undefined && Number.isFinite(hardTakeProfitRaw) && hardTakeProfitRaw > 0
       ? hardTakeProfitRaw
       : undefined;
-  const partialTpMinUpnlRaw = envNumRequired(prefix + "PARTIAL_TP_MIN_UPNL_PERCENT");
   const partialTpAmountRaw = envNumRequired(prefix + "PARTIAL_TP_AMOUNT_PERCENT");
-  const partialTpMinUpnl =
-    partialTpMinUpnlRaw !== undefined && Number.isFinite(partialTpMinUpnlRaw) && partialTpMinUpnlRaw > 0
-      ? partialTpMinUpnlRaw
-      : undefined;
+  const partialTpSrRangeRaw = envNumRequired(prefix + "PARTIAL_TP_SR_RANGE_PERCENT");
+  const partialTpRocRaw = envNumRequired(prefix + "PARTIAL_TP_ROC_THRESHOLD");
+  const partialTpReaddRomRaw = envNumRequired(prefix + "PARTIAL_TP_READD_ROM_PERCENT");
+  const partialTpRepeatRaw = envStrRequired(prefix + "PARTIAL_TP_REPEAT_CYCLE");
   const partialTpAmount =
     partialTpAmountRaw !== undefined &&
     Number.isFinite(partialTpAmountRaw) &&
@@ -236,7 +235,24 @@ function loadCombConfigForBot(botIndex: number): CombInstanceConfig {
     partialTpAmountRaw <= 100
       ? partialTpAmountRaw
       : undefined;
-  const partialTpEnabled = partialTpMinUpnl != null && partialTpAmount != null;
+  const partialTpSrRange =
+    partialTpSrRangeRaw !== undefined && Number.isFinite(partialTpSrRangeRaw) && partialTpSrRangeRaw > 0
+      ? partialTpSrRangeRaw
+      : undefined;
+  const partialTpRoc =
+    partialTpRocRaw !== undefined && Number.isFinite(partialTpRocRaw) && partialTpRocRaw > 0
+      ? partialTpRocRaw
+      : undefined;
+  const partialTpReaddRom =
+    partialTpReaddRomRaw !== undefined && Number.isFinite(partialTpReaddRomRaw) && partialTpReaddRomRaw > 0
+      ? partialTpReaddRomRaw
+      : undefined;
+  const partialTpRepeatCycle =
+    partialTpRepeatRaw == null
+      ? true
+      : !["false", "0", "no"].includes(partialTpRepeatRaw.trim().toLowerCase());
+  const partialTpEnabled =
+    partialTpAmount != null && partialTpSrRange != null && partialTpRoc != null && partialTpReaddRom != null;
   const badEntryFilters = parseCombBadEntryFiltersJson(envStrRequired(prefix + "BAD_ENTRY_FILTERS"));
   const marginTradeMode = parseCombTradeMarginMode(String(config.MARGIN_TRADE_MODE ?? ""));
   if (!marginTradeMode) {
@@ -280,8 +296,11 @@ function loadCombConfigForBot(botIndex: number): CombInstanceConfig {
     TELEGRAM_CHAT_ID: telegramChatIds,
     MARGIN_STOP_LOSS: marginStopLoss,
     HARD_TAKE_PROFIT_PCT: hardTakeProfit,
-    PARTIAL_TP_MIN_UPNL_PERCENT: partialTpEnabled ? partialTpMinUpnl : undefined,
     PARTIAL_TP_AMOUNT_PERCENT: partialTpEnabled ? partialTpAmount : undefined,
+    PARTIAL_TP_SR_RANGE_PERCENT: partialTpEnabled ? partialTpSrRange : undefined,
+    PARTIAL_TP_ROC_THRESHOLD: partialTpEnabled ? partialTpRoc : undefined,
+    PARTIAL_TP_READD_ROM_PERCENT: partialTpEnabled ? partialTpReaddRom : undefined,
+    PARTIAL_TP_REPEAT_CYCLE: partialTpEnabled ? partialTpRepeatCycle : undefined,
     BAD_ENTRY_FILTERS: badEntryFilters,
     MARGIN_TRADE_MODE: marginTradeMode,
     STARTING_BALANCE: startingBalance,
@@ -857,9 +876,13 @@ class CombinationBot {
         para,
         "/set_tp all|{SYMBOL} {percent} — Hard take profit as % of margin \n(e.g. /set_tp all 40). 0 = disabled.",
         para,
-        "/set_partial_tp all|{SYMBOL} {threshold} {amount} — Once per position, close {amount}% of the size when unrealized PnL reaches {threshold}% of margin. The rest stays open \n(e.g. /set_partial_tp all 50 50). 0 0 = disabled. Amount must be 1–100.",
+        "/set_partial_tp all|{SYMBOL} {amount} {sr_pct} {roc_pct} {readd_rom} [repeat|once] — Scale out {amount}% when live SR range and ROC hit, then re-add that slice when ROM from original entry falls to {readd_rom}% \n(e.g. /set_partial_tp all 50 1.2 0.6 20 repeat). roc_pct is percent (0.6 = 0.6%). off = disabled.",
         para,
-        "/set_roc_filter all|{SYMBOL} {long_pct} {short_pct} — Entry filter ROC \n(e.g. /set_roc_filter all 0.6 0.6). Both values required. 0 = disabled for that side.",
+        "/set_roc_filter all|{SYMBOL} {long_max} {short_max} — Too-strong ROC \n(e.g. /set_roc_filter all 0.6 0.6). 0 = unset that side's max.",
+        para,
+        "/set_roc_min_filter all|{SYMBOL} {long_min} {short_min} — Too-weak ROC \n(e.g. /set_roc_min_filter all 0.3 0.3). Match when rocHigh < min (long) or |rocLow| < min (short). 0 = unset that side's min.",
+        para,
+        "/set_roc_filter all|{SYMBOL} {long_min} {long_max} {short_min} {short_max} — Both min and max on the same filter \n(e.g. /set_roc_filter all 0.3 0.6 0.3 0.6).",
         para,
         "/set_sr_range_filter all|{SYMBOL} {min|off} {max|off} — Entry filter SR range % of support \n(e.g. /set_sr_range_filter all 0.5 2). off = unset that bound.",
         para,
@@ -1045,8 +1068,11 @@ class CombinationBot {
       TELEGRAM_CHAT_ID: [telegramChatId],
       MARGIN_STOP_LOSS: stopLoss && stopLoss > 0 ? stopLoss : undefined,
       HARD_TAKE_PROFIT_PCT: hardTakeProfit && hardTakeProfit > 0 ? hardTakeProfit : undefined,
-      PARTIAL_TP_MIN_UPNL_PERCENT: defaults.partialTpMinUpnlPercent,
       PARTIAL_TP_AMOUNT_PERCENT: defaults.partialTpAmountPercent,
+      PARTIAL_TP_SR_RANGE_PERCENT: defaults.partialTpSrRangePercent,
+      PARTIAL_TP_ROC_THRESHOLD: defaults.partialTpRocThreshold,
+      PARTIAL_TP_READD_ROM_PERCENT: defaults.partialTpReaddRomPercent,
+      PARTIAL_TP_REPEAT_CYCLE: defaults.partialTpRepeatCycle,
       BAD_ENTRY_FILTERS: defaults.badEntryFilters,
       TRAIL_CUT_PERCENT: defaults.trailCutPercent,
       TRAIL_CUT_MODE: defaults.trailCutMode,
@@ -1996,35 +2022,63 @@ class CombinationBot {
       }
 
       const target = parts[1];
-      const thresholdStr = parts[2];
-      const amountStr = parts[3];
-      if (!target || thresholdStr === undefined || amountStr === undefined) {
-        TelegramService.queueMsgPriority(
-          "Usage: /set_partial_tp all {threshold} {amount} or /set_partial_tp {SYMBOL} {threshold} {amount} (e.g. /set_partial_tp all 50 50). 0 0 = disabled.",
-          this.generalChatId
-        );
+      const amountStr = parts[2];
+      const srStr = parts[3];
+      const rocStr = parts[4];
+      const readdStr = parts[5];
+      const repeatStr = parts[6];
+      const usage =
+        "Usage: /set_partial_tp all {amount} {sr_pct} {roc_pct} {readd_rom} [repeat|once] or /set_partial_tp {SYMBOL} ... (e.g. /set_partial_tp all 50 1.2 0.6 20 repeat). roc_pct is percent (0.6 = 0.6%). off = disabled.";
+      if (!target || amountStr === undefined) {
+        TelegramService.queueMsgPriority(usage, this.generalChatId);
         return;
       }
-      const threshold = Number(thresholdStr);
-      const amount = Number(amountStr);
-      const disabling = threshold === 0 && amount === 0;
-      const valid =
-        disabling ||
-        (Number.isFinite(threshold) &&
-          threshold > 0 &&
+      const disabling = amountStr.toLowerCase() === "off" || (amountStr === "0" && srStr === undefined);
+      let update: {
+        amountPercent: number;
+        srRangePercent: number;
+        rocThreshold: number;
+        readdRomPercent: number;
+        repeatCycle: boolean;
+      } | null = null;
+      if (!disabling) {
+        if (srStr === undefined || rocStr === undefined || readdStr === undefined) {
+          TelegramService.queueMsgPriority(usage, this.generalChatId);
+          return;
+        }
+        const amount = Number(amountStr);
+        const srRange = Number(srStr);
+        const rocPct = Number(rocStr);
+        const readdRom = Number(readdStr);
+        const repeatCycle = repeatStr == null || repeatStr.toLowerCase() !== "once";
+        const valid =
           Number.isFinite(amount) &&
           amount > 0 &&
-          amount <= 100);
-      if (!valid) {
-        TelegramService.queueMsgPriority(
-          "Threshold must be greater than 0 and amount must be from 1 to 100. Use 0 0 to disable.",
-          this.generalChatId
-        );
-        return;
+          amount <= 100 &&
+          Number.isFinite(srRange) &&
+          srRange > 0 &&
+          Number.isFinite(rocPct) &&
+          rocPct > 0 &&
+          Number.isFinite(readdRom) &&
+          readdRom > 0;
+        if (!valid) {
+          TelegramService.queueMsgPriority(
+            "amount must be 1–100. sr_pct, roc_pct, and readd_rom must be greater than 0. Use off to disable.",
+            this.generalChatId
+          );
+          return;
+        }
+        update = {
+          amountPercent: amount,
+          srRangePercent: srRange,
+          rocThreshold: rocPct / 100,
+          readdRomPercent: readdRom,
+          repeatCycle,
+        };
       }
 
       const applyToInstance = async (inst: CombBotInstance): Promise<void> => {
-        inst.applyPartialTakeProfit(threshold, amount);
+        inst.applyPartialTakeProfit(update);
         const status = inst.formatPartialTakeProfitStatus();
         if (inst.telegramChatId) {
           TelegramService.queueMsg(
@@ -2044,7 +2098,7 @@ class CombinationBot {
         TelegramService.queueMsgPriority(
           disabling
             ? `Partial take profit disabled on all instances (${symbolsStr}).`
-            : `Setting partial take profit to threshold ${threshold}% and amount ${amount}% on all instances (${symbolsStr}).`,
+            : `Setting partial TP SR+ROC on all instances (${symbolsStr}).`,
           this.generalChatId
         );
         for (const inst of this.instances) {
@@ -2070,56 +2124,19 @@ class CombinationBot {
       );
     });
 
-    TelegramService.appendTgCmdHandler("set_roc_filter", async (ctx) => {
-      const chatId = ctx.chat?.id;
-      if (chatId === undefined) return;
-      const rawText = ctx.text || "";
-      const parts = rawText.trim().split(/\s+/).filter(Boolean);
+    const rocFilterUsage =
+      "Usage: /set_roc_filter all {long_max} {short_max} (too strong) or /set_roc_filter all {long_min} {long_max} {short_min} {short_max}. /set_roc_min_filter all {long_min} {short_min} sets too-weak only. 0 unsets that bound.";
 
-      if (!this.isGeneralChat(chatId)) {
-        TelegramService.queueMsgPriority("Use /set_roc_filter in the general channel.", String(chatId));
-        return;
-      }
-
-      const target = parts[1];
-      const longStr = parts[2];
-      const shortStr = parts[3];
-      if (!target || longStr === undefined || shortStr === undefined) {
-        TelegramService.queueMsgPriority(
-          "Usage: /set_roc_filter all {long_pct} {short_pct} or /set_roc_filter {SYMBOL} {long_pct} {short_pct} (e.g. /set_roc_filter all 0.6 0.6). Both values required. 0 = disabled for that side.",
-          this.generalChatId
-        );
-        return;
-      }
-      const longPct = Number(longStr);
-      const shortPct = Number(shortStr);
-      if (!Number.isFinite(longPct) || longPct < 0 || !Number.isFinite(shortPct) || shortPct < 0) {
-        TelegramService.queueMsgPriority("Both long_pct and short_pct must be non-negative numbers.", this.generalChatId);
-        return;
-      }
-
-      const applyToInstance = (inst: CombBotInstance): void => {
-        inst.applyBadEntryRocFilter(longPct, shortPct);
-        const status = inst.formatBadEntryStatus();
-        if (inst.telegramChatId) {
-          TelegramService.queueMsg(`${status} for ${inst.symbol}.`, inst.telegramChatId);
-        }
-      };
-
+    const applyRocFilterToTarget = (
+      target: string,
+      apply: (inst: CombBotInstance) => void,
+      allMessage: string,
+    ): void => {
       if (target.toLowerCase() === "all") {
-        const symbolsStr = this.instances.map((i) => i.symbol).join(", ");
-        TelegramService.queueMsgPriority(
-          longPct === 0 && shortPct === 0
-            ? `ROC filter disabled on all instances (${symbolsStr}).`
-            : `Setting ROC filter (long ${longPct}%, short ${shortPct}%) on all instances (${symbolsStr}).`,
-          this.generalChatId
-        );
-        for (const inst of this.instances) {
-          applyToInstance(inst);
-        }
+        TelegramService.queueMsgPriority(allMessage, this.generalChatId);
+        for (const inst of this.instances) apply(inst);
         return;
       }
-
       const inst = this.instances.find((i) => i.symbol.toUpperCase() === target.toUpperCase());
       if (!inst) {
         TelegramService.queueMsgPriority(
@@ -2128,8 +2145,135 @@ class CombinationBot {
         );
         return;
       }
-      applyToInstance(inst);
+      apply(inst);
       TelegramService.queueMsgPriority(`${inst.formatBadEntryStatus()} for ${inst.symbol}.`, this.generalChatId);
+    };
+
+    const notifyRocStatus = (inst: CombBotInstance): void => {
+      if (inst.telegramChatId) {
+        TelegramService.queueMsg(`${inst.formatBadEntryStatus()} for ${inst.symbol}.`, inst.telegramChatId);
+      }
+    };
+
+    const parseNonNegativePct = (raw: string): number | null => {
+      const n = Number(raw);
+      return Number.isFinite(n) && n >= 0 ? n : null;
+    };
+
+    const rocMinBelowMax = (minPct: number, maxPct: number): boolean => {
+      if (!(minPct > 0) || !(maxPct > 0)) return true;
+      return minPct < maxPct;
+    };
+
+    TelegramService.appendTgCmdHandler("set_roc_filter", async (ctx) => {
+      const chatId = ctx.chat?.id;
+      if (chatId === undefined) return;
+      const parts = (ctx.text || "").trim().split(/\s+/).filter(Boolean);
+
+      if (!this.isGeneralChat(chatId)) {
+        TelegramService.queueMsgPriority("Use /set_roc_filter in the general channel.", String(chatId));
+        return;
+      }
+
+      const target = parts[1];
+      const a = parts[2];
+      const b = parts[3];
+      const c = parts[4];
+      const d = parts[5];
+      if (!target || a === undefined || b === undefined || (c !== undefined) !== (d !== undefined)) {
+        TelegramService.queueMsgPriority(rocFilterUsage, this.generalChatId);
+        return;
+      }
+
+      if (c !== undefined && d !== undefined) {
+        const longMin = parseNonNegativePct(a);
+        const longMax = parseNonNegativePct(b);
+        const shortMin = parseNonNegativePct(c);
+        const shortMax = parseNonNegativePct(d);
+        if (longMin == null || longMax == null || shortMin == null || shortMax == null) {
+          TelegramService.queueMsgPriority("ROC min/max values must be non-negative numbers.", this.generalChatId);
+          return;
+        }
+        if (!rocMinBelowMax(longMin, longMax) || !rocMinBelowMax(shortMin, shortMax)) {
+          TelegramService.queueMsgPriority("ROC min must be below ROC max on each side.", this.generalChatId);
+          return;
+        }
+        applyRocFilterToTarget(
+          target,
+          (inst) => {
+            inst.applyBadEntryRocMinFilter(longMin, shortMin);
+            inst.applyBadEntryRocFilter(longMax, shortMax);
+            notifyRocStatus(inst);
+          },
+          `Setting ROC min/max (long ${longMin}%–${longMax}%, short ${shortMin}%–${shortMax}%) on all instances (${this.instances.map((i) => i.symbol).join(", ")}).`,
+        );
+        return;
+      }
+
+      const longMax = parseNonNegativePct(a);
+      const shortMax = parseNonNegativePct(b);
+      if (longMax == null || shortMax == null) {
+        TelegramService.queueMsgPriority("Both long_max and short_max must be non-negative numbers.", this.generalChatId);
+        return;
+      }
+      applyRocFilterToTarget(
+        target,
+        (inst) => {
+          inst.applyBadEntryRocFilter(longMax, shortMax);
+          notifyRocStatus(inst);
+        },
+        longMax === 0 && shortMax === 0
+          ? `ROC max filter unset on all instances (${this.instances.map((i) => i.symbol).join(", ")}).`
+          : `Setting ROC max filter (long ${longMax}%, short ${shortMax}%) on all instances (${this.instances.map((i) => i.symbol).join(", ")}).`,
+      );
+    });
+
+    TelegramService.appendTgCmdHandler("set_roc_min_filter", async (ctx) => {
+      const chatId = ctx.chat?.id;
+      if (chatId === undefined) return;
+      const parts = (ctx.text || "").trim().split(/\s+/).filter(Boolean);
+
+      if (!this.isGeneralChat(chatId)) {
+        TelegramService.queueMsgPriority("Use /set_roc_min_filter in the general channel.", String(chatId));
+        return;
+      }
+
+      const target = parts[1];
+      const longStr = parts[2];
+      const shortStr = parts[3];
+      if (!target || longStr === undefined || shortStr === undefined) {
+        TelegramService.queueMsgPriority(
+          "Usage: /set_roc_min_filter all {long_min} {short_min} or /set_roc_min_filter {SYMBOL} {long_min} {short_min} (e.g. /set_roc_min_filter all 0.3 0.3). 0 = unset that side's min.",
+          this.generalChatId
+        );
+        return;
+      }
+      const longMin = parseNonNegativePct(longStr);
+      const shortMin = parseNonNegativePct(shortStr);
+      if (longMin == null || shortMin == null) {
+        TelegramService.queueMsgPriority("Both long_min and short_min must be non-negative numbers.", this.generalChatId);
+        return;
+      }
+      applyRocFilterToTarget(
+        target,
+        (inst) => {
+          const filter = inst.badEntryFilters[0];
+          const longMaxPct = filter?.longHighThreshold != null ? filter.longHighThreshold * 100 : 0;
+          const shortMaxPct = filter?.shortLowThreshold != null ? Math.abs(filter.shortLowThreshold) * 100 : 0;
+          if (!rocMinBelowMax(longMin, longMaxPct) || !rocMinBelowMax(shortMin, shortMaxPct)) {
+            TelegramService.queueMsgPriority(
+              `ROC min must be below ROC max for ${inst.symbol}.`,
+              this.generalChatId
+            );
+            return;
+          }
+          inst.applyBadEntryRocMinFilter(longMin, shortMin);
+          notifyRocStatus(inst);
+        },
+        longMin === 0 && shortMin === 0
+          ? `ROC min filter unset on all instances (${this.instances.map((i) => i.symbol).join(", ")}).`
+          : `Setting ROC min filter (long ${longMin}%, short ${shortMin}%) on all instances (${this.instances.map((i) => i.symbol).join(", ")}).`,
+      );
     });
 
     TelegramService.appendTgCmdHandler("set_bad_entry_min_pnl", async (ctx) => {

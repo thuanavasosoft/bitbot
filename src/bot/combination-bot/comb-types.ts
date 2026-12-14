@@ -20,7 +20,9 @@ export type CombBadEntryFilter = {
   kind?: "roc" | "sr_range" | "combined";
   action: CombBadEntryFilterAction;
   longHighThreshold?: number;
+  longHighMinThreshold?: number;
   shortLowThreshold?: number;
+  shortLowMinThreshold?: number;
   minSRPct?: number;
   maxSRPct?: number;
   minUnrealizedPnlPercent?: number;
@@ -165,13 +167,18 @@ export interface CombInstanceConfig {
   /** Hard take profit as % of margin (ROM), same semantics as dashboard takeProfitPercentage. Undefined = disabled. */
   HARD_TAKE_PROFIT_PCT?: number;
   /**
-   * Partial take profit. Both must be set. Undefined = disabled.
-   * Threshold is unrealized PnL as % of margin. Amount is the percent of that uPnL (and of size) to close.
-   * The rest of the position stays open.
+   * Partial TP SR+ROC cycle. All of amount, SR range, ROC, and re-add ROM must be set.
+   * Amount is the percent of live size to close. 100 closes the whole position.
    */
-  PARTIAL_TP_MIN_UPNL_PERCENT?: number;
-  /** Percent of the unrealized PnL to lock in. 100 closes the whole position. */
   PARTIAL_TP_AMOUNT_PERCENT?: number;
+  /** Live SR range % (resistance−support)/support×100 that arms a partial. */
+  PARTIAL_TP_SR_RANGE_PERCENT?: number;
+  /** Live ROC ratio (same units as bad-entry ROC). Long: rocHigh. Short: |rocLow|. */
+  PARTIAL_TP_ROC_THRESHOLD?: number;
+  /** Re-add the closed slice when ROM % of margin from original entry falls to this. */
+  PARTIAL_TP_READD_ROM_PERCENT?: number;
+  /** When false, one scale-out and at most one scale-in. Omit/true repeats. */
+  PARTIAL_TP_REPEAT_CYCLE?: boolean;
   /** Entry filters. ROC thresholds are fractions (0.006 = 0.6%). */
   BAD_ENTRY_FILTERS?: CombBadEntryFilter[];
   /**

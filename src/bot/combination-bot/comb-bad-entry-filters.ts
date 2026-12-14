@@ -12,7 +12,9 @@ export type CombBadEntryLegacySource = {
 export function filterHasRocThresholds(filter: CombBadEntryFilter): boolean {
   return (
     (filter.longHighThreshold != null && Number.isFinite(filter.longHighThreshold)) ||
-    (filter.shortLowThreshold != null && Number.isFinite(filter.shortLowThreshold))
+    (filter.longHighMinThreshold != null && Number.isFinite(filter.longHighMinThreshold)) ||
+    (filter.shortLowThreshold != null && Number.isFinite(filter.shortLowThreshold)) ||
+    (filter.shortLowMinThreshold != null && Number.isFinite(filter.shortLowMinThreshold))
   );
 }
 
@@ -43,21 +45,19 @@ export function rocFilterMatches(
   signal: CombSignalResult,
   side: "long" | "short",
 ): boolean {
-  if (
-    side === "long" &&
-    filter.longHighThreshold != null &&
-    filter.longHighThreshold > 0 &&
-    (signal.roc?.rocHigh ?? 0) > filter.longHighThreshold
-  ) {
-    return true;
+  if (side === "long") {
+    const high = signal.roc?.rocHigh ?? 0;
+    const max = filter.longHighThreshold;
+    const min = filter.longHighMinThreshold;
+    if (max != null && max > 0 && high > max) return true;
+    if (min != null && min > 0 && high < min) return true;
+    return false;
   }
-  if (
-    side === "short" &&
-    filter.shortLowThreshold != null &&
-    (signal.roc?.rocLow ?? 0) < -Math.abs(filter.shortLowThreshold)
-  ) {
-    return true;
-  }
+  const low = signal.roc?.rocLow ?? 0;
+  const max = filter.shortLowThreshold;
+  const min = filter.shortLowMinThreshold;
+  if (max != null && max !== 0 && low < -Math.abs(max)) return true;
+  if (min != null && min > 0 && low > -Math.abs(min)) return true;
   return false;
 }
 
@@ -173,8 +173,14 @@ export function parseCombBadEntryFiltersJson(raw: string | undefined): CombBadEn
       if (typeof rec.longHighThreshold === "number" && Number.isFinite(rec.longHighThreshold)) {
         filter.longHighThreshold = rec.longHighThreshold;
       }
+      if (typeof rec.longHighMinThreshold === "number" && Number.isFinite(rec.longHighMinThreshold)) {
+        filter.longHighMinThreshold = rec.longHighMinThreshold;
+      }
       if (typeof rec.shortLowThreshold === "number" && Number.isFinite(rec.shortLowThreshold)) {
         filter.shortLowThreshold = rec.shortLowThreshold;
+      }
+      if (typeof rec.shortLowMinThreshold === "number" && Number.isFinite(rec.shortLowMinThreshold)) {
+        filter.shortLowMinThreshold = rec.shortLowMinThreshold;
       }
       const minSR =
         typeof rec.minSRPct === "number" && Number.isFinite(rec.minSRPct)

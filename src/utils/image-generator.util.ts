@@ -381,7 +381,7 @@ export async function generateImageOfCandlesWithSupportResistance(
       borderDash: [6, 4],
       label: {
         display: true,
-        content: [`Partial TP ${partialTpLevel.amount}%`],
+        content: [`Re-add ROM ${partialTpLevel.amount}%`],
         position: "end",
         backgroundColor: partialColor,
         color: "#FFFFFF",

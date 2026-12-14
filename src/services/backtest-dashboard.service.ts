@@ -36,7 +36,9 @@ export type TrailMultiplierOptimizationRunCreateBody = {
     kind?: "roc" | "sr_range" | "combined";
     action: "virtual_close" | "skip_virtual_open";
     longHighThreshold?: number;
+    longHighMinThreshold?: number;
     shortLowThreshold?: number;
+    shortLowMinThreshold?: number;
     minPercent?: number;
     maxPercent?: number;
     minUnrealizedPnlPercent?: number;

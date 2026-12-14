@@ -10,11 +10,19 @@ import {
   type CombBadEntryFilterAction,
   badEntryMfePullbackFraction,
   ensureWorkingFilter,
+  entrySrRangePercent,
   filterVirtualCloseGatePasses,
   matchingBadEntryFilters,
   pruneEmptyFilters,
   resolveCombBadEntryFilters,
 } from "./comb-bad-entry-filters";
+import {
+  allowAnotherScaleOut,
+  armPartialReadd,
+  liveSrRocHitsPartial,
+  readdBaseFromNotional,
+  shouldReaddPartial,
+} from "./comb-partial-tp-sr-roc-cycle";
 import CombOrderWatcher from "./comb-order-watcher";
 import CombCandles from "./comb-candles";
 import CombUtils, { getLtpOrMarkPrice, quantizePriceByPrecision } from "./comb-utils";
@@ -229,14 +237,25 @@ class CombBotInstance {
   hardTakeProfitPercent?: number;
   /** Take-profit trigger price for the current position. Cleared on close. */
   currTakeProfitPrice?: number;
-  /** Unrealized PnL as % of margin that arms a one-time partial close. Undefined = disabled. */
-  partialTpMinUpnlPercent?: number;
-  /** Percent of that unrealized PnL, and of position size, to close. */
+  /** Percent of live size to close on each SR+ROC scale-out. Undefined = disabled. */
   partialTpAmountPercent?: number;
-  /** Price where the partial take profit arms. */
-  currPartialTpPrice?: number;
-  /** Partial take profit already fired for the open position. */
-  partialTpTaken = false;
+  /** Live SR range % that arms a virtual partial. */
+  partialTpSrRangePercent?: number;
+  /** Live ROC ratio. Long: rocHigh. Short: |rocLow|. */
+  partialTpRocThreshold?: number;
+  /** Re-add the closed slice when ROM % of original entry falls to this. */
+  partialTpReaddRomPercent?: number;
+  /** False = one scale-out / scale-in per position. */
+  partialTpRepeatCycle = true;
+  /** Original entry used for ROM (does not follow exchange avg after a re-add). */
+  partialCycleEntryPrice?: number;
+  /** After an SR+ROC partial, wait for ROM from entry to fall to `partialTpReaddRomPercent`. */
+  partialReaddArmed = false;
+  partialCycleClosedNotional = 0;
+  /** True after at least one cycle partial; next partial also needs ROM above z. */
+  partialCycleDidPartial = false;
+  /** Re-add trigger price for the chart when a scale-in is armed. */
+  currPartialReaddPrice?: number;
   /** Latest breakout signal from the candle watcher (S/R, ROC high/low, consolidation). */
   lastSignalResult: CombSignalResult | null = null;
   /** Signal snapshot taken at entry; used for bad-entry ROC/SR and consolidation window. */
@@ -395,8 +414,11 @@ class CombBotInstance {
     this.telegramChatId = config.TELEGRAM_CHAT_ID.map(String).filter((id) => id.trim() !== "");
     this.marginStopLossPercent = config.MARGIN_STOP_LOSS;
     this.hardTakeProfitPercent = config.HARD_TAKE_PROFIT_PCT;
-    this.partialTpMinUpnlPercent = config.PARTIAL_TP_MIN_UPNL_PERCENT;
     this.partialTpAmountPercent = config.PARTIAL_TP_AMOUNT_PERCENT;
+    this.partialTpSrRangePercent = config.PARTIAL_TP_SR_RANGE_PERCENT;
+    this.partialTpRocThreshold = config.PARTIAL_TP_ROC_THRESHOLD;
+    this.partialTpReaddRomPercent = config.PARTIAL_TP_READD_ROM_PERCENT;
+    this.partialTpRepeatCycle = config.PARTIAL_TP_REPEAT_CYCLE !== false;
     this.badEntryFilters = resolveCombBadEntryFilters({
       badEntryFilters: config.BAD_ENTRY_FILTERS,
     });
@@ -730,8 +752,14 @@ class CombBotInstance {
     const lines = this.badEntryFilters.map((filter, i) => {
       const action = filter.action === "skip_virtual_open" ? "skip open" : "virtual close";
       const bits: string[] = [`#${i + 1} ${action}`];
+      if (filter.longHighMinThreshold != null && filter.longHighMinThreshold > 0) {
+        bits.push(`long ROC < ${(filter.longHighMinThreshold * 100).toFixed(4)}%`);
+      }
       if (filter.longHighThreshold != null && filter.longHighThreshold > 0) {
         bits.push(`long ROC > ${(filter.longHighThreshold * 100).toFixed(4)}%`);
+      }
+      if (filter.shortLowMinThreshold != null && filter.shortLowMinThreshold > 0) {
+        bits.push(`short ROC > -${(Math.abs(filter.shortLowMinThreshold) * 100).toFixed(4)}%`);
       }
       if (filter.shortLowThreshold != null && filter.shortLowThreshold !== 0) {
         bits.push(`short ROC < -${(Math.abs(filter.shortLowThreshold) * 100).toFixed(4)}%`);
@@ -966,7 +994,7 @@ class CombBotInstance {
     this.leverage = newLeverage;
     this.updateCurrStopLossFromPosition();
     this.updateCurrTakeProfitFromPosition();
-    this.updateCurrPartialTakeProfitFromPosition();
+    this.updateCurrPartialReaddPriceFromPosition();
     return { appliedOnExchange: applyOnExchangeNow };
   }
 
@@ -998,105 +1026,259 @@ class CombBotInstance {
 
   isPartialTakeProfitEnabled(): boolean {
     return (
-      this.partialTpMinUpnlPercent != null &&
-      this.partialTpMinUpnlPercent > 0 &&
       this.partialTpAmountPercent != null &&
       this.partialTpAmountPercent > 0 &&
-      this.partialTpAmountPercent <= 100
+      this.partialTpAmountPercent <= 100 &&
+      this.partialTpSrRangePercent != null &&
+      this.partialTpSrRangePercent > 0 &&
+      this.partialTpRocThreshold != null &&
+      this.partialTpRocThreshold > 0 &&
+      this.partialTpReaddRomPercent != null &&
+      this.partialTpReaddRomPercent > 0
     );
   }
 
-  /**
-   * Partial TP from entry: price move = (threshold percent / leverage), i.e. percent of margin (ROM).
-   */
-  computePartialTakeProfitPrice(entryFill: number, side: TPositionSide): number | undefined {
-    if (!this.isPartialTakeProfitEnabled()) return undefined;
-    if (!Number.isFinite(entryFill) || !(this.leverage > 0)) return undefined;
+  resetPartialCycleState(): void {
+    this.partialReaddArmed = false;
+    this.partialCycleClosedNotional = 0;
+    this.partialCycleDidPartial = false;
+    this.partialCycleEntryPrice = undefined;
+    this.currPartialReaddPrice = undefined;
+  }
 
-    const thresholdFrac = this.partialTpMinUpnlPercent! / 100;
+  beginPartialCycle(entryPrice: number): void {
+    this.resetPartialCycleState();
+    if (!(entryPrice > 0)) return;
+    this.partialCycleEntryPrice = entryPrice;
+  }
+
+  /**
+   * Re-add ROM from original entry: price move = (percent / leverage).
+   */
+  computePartialReaddPrice(entryFill: number, side: TPositionSide): number | undefined {
+    if (!this.isPartialTakeProfitEnabled() || this.partialTpReaddRomPercent == null) return undefined;
+    if (!Number.isFinite(entryFill) || !(this.leverage > 0)) return undefined;
+    const romFrac = this.partialTpReaddRomPercent / 100;
     const raw =
       side === "long"
-        ? entryFill * (1 + thresholdFrac / this.leverage)
-        : entryFill * (1 - thresholdFrac / this.leverage);
-    return quantizePriceByPrecision(raw, this.pricePrecision, side === "long" ? "up" : "down");
+        ? entryFill * (1 + romFrac / this.leverage)
+        : entryFill * (1 - romFrac / this.leverage);
+    return quantizePriceByPrecision(raw, this.pricePrecision, side === "long" ? "down" : "up");
   }
 
-  updateCurrPartialTakeProfitFromPosition(): void {
+  updateCurrPartialReaddPriceFromPosition(): void {
     const pos = this.currActivePosition;
-    if (!pos || !this.isPartialTakeProfitEnabled()) {
-      this.currPartialTpPrice = undefined;
+    const entry = this.partialCycleEntryPrice ?? pos?.avgPrice;
+    if (!pos || !this.isPartialTakeProfitEnabled() || !this.partialReaddArmed || entry == null) {
+      this.currPartialReaddPrice = undefined;
       return;
     }
-    this.currPartialTpPrice = this.computePartialTakeProfitPrice(pos.avgPrice, pos.side);
+    this.currPartialReaddPrice = this.computePartialReaddPrice(entry, pos.side);
   }
 
-  applyPartialTakeProfit(threshold: number, amount: number): void {
+  applyPartialTakeProfit(update: {
+    amountPercent: number;
+    srRangePercent: number;
+    rocThreshold: number;
+    readdRomPercent: number;
+    repeatCycle: boolean;
+  } | null): void {
     const enabled =
-      Number.isFinite(threshold) &&
-      threshold > 0 &&
-      Number.isFinite(amount) &&
-      amount > 0 &&
-      amount <= 100;
-    if (!enabled) {
-      this.partialTpMinUpnlPercent = undefined;
+      update != null &&
+      Number.isFinite(update.amountPercent) &&
+      update.amountPercent > 0 &&
+      update.amountPercent <= 100 &&
+      Number.isFinite(update.srRangePercent) &&
+      update.srRangePercent > 0 &&
+      Number.isFinite(update.rocThreshold) &&
+      update.rocThreshold > 0 &&
+      Number.isFinite(update.readdRomPercent) &&
+      update.readdRomPercent > 0;
+    if (!enabled || update == null) {
       this.partialTpAmountPercent = undefined;
-      this.currPartialTpPrice = undefined;
+      this.partialTpSrRangePercent = undefined;
+      this.partialTpRocThreshold = undefined;
+      this.partialTpReaddRomPercent = undefined;
+      this.partialTpRepeatCycle = true;
+      this.partialReaddArmed = false;
+      this.partialCycleClosedNotional = 0;
+      this.currPartialReaddPrice = undefined;
       return;
     }
-    this.partialTpMinUpnlPercent = threshold;
-    this.partialTpAmountPercent = amount;
-    this.updateCurrPartialTakeProfitFromPosition();
+    this.partialTpAmountPercent = update.amountPercent;
+    this.partialTpSrRangePercent = update.srRangePercent;
+    this.partialTpRocThreshold = update.rocThreshold;
+    this.partialTpReaddRomPercent = update.readdRomPercent;
+    this.partialTpRepeatCycle = update.repeatCycle;
+    this.updateCurrPartialReaddPriceFromPosition();
+  }
+
+  private srRocSlipFill(side: TPositionSide, closePx: number, isExit: boolean): number {
+    const adverse = isExit
+      ? side === "long"
+        ? closePx * (1 - TP_PB_EXIT_SLIPPAGE_FRAC)
+        : closePx * (1 + TP_PB_EXIT_SLIPPAGE_FRAC)
+      : side === "long"
+        ? closePx * (1 + TP_PB_EXIT_SLIPPAGE_FRAC)
+        : closePx * (1 - TP_PB_EXIT_SLIPPAGE_FRAC);
+    return this.quantizeToTick(adverse, side === "long" ? (isExit ? "down" : "up") : isExit ? "up" : "down");
   }
 
   /**
-   * Once per position, close `partialTpAmountPercent` of the live size when price reaches the threshold.
-   * Amount 100 closes the whole position through the existing virtual close. The trail stays in place otherwise.
+   * Dashboard `_checkSrRocPartialCycle`: on the closed 1m candle, scale out when live SR
+   * range and ROC hit, then re-add that slice's notional when ROM from original entry
+   * falls to `partialTpReaddRomPercent`. Use the previous-bar signal, like the backtest.
    */
-  async tryPartialTakeProfit(price: number): Promise<void> {
-    if (!this.isPartialTakeProfitEnabled() || this.partialTpTaken) return;
+  async checkSrRocPartialCycleOnCandleClose(
+    closedCandleOpenMs: number,
+    signalForBar: CombSignalResult | null,
+  ): Promise<void> {
+    if (!this.isPartialTakeProfitEnabled()) return;
     if (this.justManuallyClosedBy || this.isClosingPosition || !this.currActivePosition) return;
-    if (this.currPartialTpPrice == null || !Number.isFinite(price)) return;
-    const position = this.currActivePosition;
-    const hit =
-      position.side === "long"
-        ? price >= this.currPartialTpPrice
-        : price <= this.currPartialTpPrice;
-    if (!hit) return;
+    if (this.currentState !== this.waitForResolveState) return;
+    if (this.currActivePosition.marginMode === "virtual") return;
 
-    this.partialTpTaken = true;
-    if (this.partialTpAmountPercent! >= 100) {
-      await this.virtualClosePosition("hard_take_profit", price);
+    const position = this.currActivePosition;
+    const entryPrice = this.partialCycleEntryPrice ?? position.avgPrice;
+    if (!(entryPrice > 0) || !(this.leverage > 0)) return;
+
+    const closedCandle = this.currCandles.find((candle) => candle.openTime === closedCandleOpenMs);
+    const closePx = closedCandle?.closePrice;
+    if (!closedCandle || closePx == null || !Number.isFinite(closePx) || !(closePx > 0)) return;
+
+    const side = position.side;
+    const closeFillExit = this.srRocSlipFill(side, closePx, true);
+    const romNow = this.pnlPercentOfMargin(side, entryPrice, closeFillExit);
+    if (romNow == null) return;
+
+    if (this.partialReaddArmed) {
+      if (!shouldReaddPartial(romNow, this.partialTpReaddRomPercent!)) return;
+      const fill = this.srRocSlipFill(side, closePx, false);
+      const addBase = readdBaseFromNotional(this.partialCycleClosedNotional, fill);
+      if (!(addBase > 0)) {
+        this.partialReaddArmed = false;
+        this.partialCycleClosedNotional = 0;
+        this.currPartialReaddPrice = undefined;
+        return;
+      }
+      await this.executePartialReadd(this.partialCycleClosedNotional, romNow);
+      return;
+    }
+
+    const hits = liveSrRocHitsPartial({
+      side,
+      srRangePercent: entrySrRangePercent(signalForBar),
+      rocHigh: signalForBar?.roc?.rocHigh,
+      rocLow: signalForBar?.roc?.rocLow,
+      minSrRangePercent: this.partialTpSrRangePercent!,
+      rocThreshold: this.partialTpRocThreshold!,
+    });
+    if (!hits) return;
+    if (!allowAnotherScaleOut(this.partialTpRepeatCycle, this.partialCycleDidPartial)) return;
+    if (this.partialCycleDidPartial && romNow <= this.partialTpReaddRomPercent!) return;
+    const stillFavorable = side === "long" ? closeFillExit > entryPrice : closeFillExit < entryPrice;
+    if (!stillFavorable) return;
+
+    await this.executePartialScaleOut(closeFillExit, romNow);
+  }
+
+  private async executePartialScaleOut(closeFillExit: number, romNow: number): Promise<void> {
+    const position = this.currActivePosition;
+    if (!position || this.partialTpAmountPercent == null) return;
+
+    if (this.partialTpAmountPercent >= 100) {
+      this.partialCycleDidPartial = true;
+      await this.virtualClosePosition("hard_take_profit", closeFillExit);
       return;
     }
 
     this.isClosingPosition = true;
     try {
-      const closed = await this.orderExecutor.partialClose(this.partialTpAmountPercent! / 100);
-      const remainFrac = 1 - this.partialTpAmountPercent! / 100;
+      const amountFrac = Math.min(this.partialTpAmountPercent, 100) / 100;
+      const remainFrac = 1 - amountFrac;
+      const marginForSize = this.currPositionTradeMargin ?? position.initialMargin;
+      const closedNotional = new BigNumber(marginForSize).times(amountFrac).times(this.leverage).toNumber();
+      const closed = await this.orderExecutor.partialClose(amountFrac);
       position.size *= remainFrac;
       position.notional *= remainFrac;
       position.initialMargin *= remainFrac;
       if (position.maintenanceMargin != null) position.maintenanceMargin *= remainFrac;
       if (this.currPositionTradeMargin != null) this.currPositionTradeMargin *= remainFrac;
 
-      const diff = position.side === "long" ? closed.fillPrice - position.avgPrice : position.avgPrice - closed.fillPrice;
+      const entryPrice = this.partialCycleEntryPrice ?? position.avgPrice;
+      const diff = position.side === "long" ? closed.fillPrice - entryPrice : entryPrice - closed.fillPrice;
       const gross = diff * closed.closedQty;
-      const fee = Math.abs(closed.fillPrice * closed.closedQty) * (0.05 / 100);
+      const fee = Math.abs(closed.fillPrice * closed.closedQty) * CombBotInstance.DASHBOARD_FEE_RATE;
       const net = new BigNumber(gross).minus(fee).toNumber();
       this.totalActualCalculatedProfit = new BigNumber(this.totalActualCalculatedProfit).plus(net).toNumber();
       this.applyEquityDelta(net, "virtual_close");
+      if (this.isFixedBankrollEnabled()) {
+        this.applyFixedBankrollDelta(net, "virtual_close");
+      }
+
+      this.partialCycleDidPartial = true;
+      if (armPartialReadd(romNow, this.partialTpReaddRomPercent!)) {
+        this.partialReaddArmed = true;
+        this.partialCycleClosedNotional = closedNotional;
+        this.updateCurrPartialReaddPriceFromPosition();
+      } else {
+        this.partialReaddArmed = false;
+        this.partialCycleClosedNotional = 0;
+        this.currPartialReaddPrice = undefined;
+      }
 
       const message =
-        `🟣 Partial take profit (${position.side})\n` +
+        `🟣 Partial TP SR+ROC scale-out (${position.side})\n` +
         `Closed ${this.partialTpAmountPercent}% of size at ${closed.fillPrice}\n` +
+        `ROM at close: ${romNow.toFixed(2)}% of margin\n` +
         `Locked: ${net >= 0 ? "🟩" : "🟥"} ${net.toFixed(4)} USDT\n` +
-        `The remaining position stays open.`;
+        (this.partialReaddArmed
+          ? `Re-add armed at ROM ≤ ${formatEnUsNumber(this.partialTpReaddRomPercent!, 4)}%.`
+          : `The remaining position stays open.`);
       this.queueMsgPriority(message);
-      console.log(`[COMB] partial TP symbol=${this.symbol} fill=${closed.fillPrice} qty=${closed.closedQty} net=${net.toFixed(4)}`);
+      console.log(
+        `[COMB] partial SR+ROC scale-out symbol=${this.symbol} fill=${closed.fillPrice} qty=${closed.closedQty} net=${net.toFixed(4)} readdArmed=${this.partialReaddArmed}`
+      );
     } catch (error) {
-      this.partialTpTaken = false;
-      console.error(`[COMB] partial TP failed symbol=${this.symbol}:`, error);
-      this.queueMsgPriority(`Partial take profit failed for ${this.symbol}. It will try again.`);
+      console.error(`[COMB] partial SR+ROC scale-out failed symbol=${this.symbol}:`, error);
+      this.queueMsgPriority(`Partial TP scale-out failed for ${this.symbol}. It will try again.`);
+    } finally {
+      this.isClosingPosition = false;
+    }
+  }
+
+  private async executePartialReadd(closedNotional: number, romNow: number): Promise<void> {
+    this.isClosingPosition = true;
+    try {
+      const added = await this.orderExecutor.partialReadd(closedNotional);
+      this.currActivePosition = added.position;
+      if (this.currPositionTradeMargin != null && this.leverage > 0) {
+        this.currPositionTradeMargin = new BigNumber(this.currPositionTradeMargin)
+          .plus(new BigNumber(closedNotional).div(this.leverage))
+          .toNumber();
+      }
+      const addFee = new BigNumber(closedNotional).times(CombBotInstance.DASHBOARD_FEE_RATE).toNumber();
+      this.totalActualCalculatedProfit = new BigNumber(this.totalActualCalculatedProfit).minus(addFee).toNumber();
+      this.applyEquityDelta(-addFee, "virtual_close");
+      if (this.isFixedBankrollEnabled()) {
+        this.applyFixedBankrollDelta(-addFee, "virtual_close");
+      }
+      this.partialReaddArmed = false;
+      this.partialCycleClosedNotional = 0;
+      this.currPartialReaddPrice = undefined;
+
+      const message =
+        `🟢 Partial TP SR+ROC re-add (${added.position.side})\n` +
+        `Restored ${closedNotional.toFixed(4)} USDT notional at ${added.fillPrice}\n` +
+        `ROM at re-add: ${romNow.toFixed(2)}% of margin\n` +
+        `Entry fee: ${addFee.toFixed(4)} USDT`;
+      this.queueMsgPriority(message);
+      console.log(
+        `[COMB] partial SR+ROC re-add symbol=${this.symbol} fill=${added.fillPrice} qty=${added.addedQty} notional=${closedNotional}`
+      );
+    } catch (error) {
+      console.error(`[COMB] partial SR+ROC re-add failed symbol=${this.symbol}:`, error);
+      this.queueMsgPriority(`Partial TP re-add failed for ${this.symbol}. It will try again.`);
     } finally {
       this.isClosingPosition = false;
     }
@@ -1105,12 +1287,21 @@ class CombBotInstance {
   formatPartialTakeProfitStatus(pricePrecision?: number): string {
     if (!this.isPartialTakeProfitEnabled()) return "Partial take profit: disabled";
     const fd = pricePrecision ?? this.pricePrecision;
-    const pricePart =
-      this.currPartialTpPrice != null
-        ? ` → ${formatEnUsNumber(this.currPartialTpPrice, fd)}`
-        : "";
-    const taken = this.partialTpTaken ? " (already taken)" : "";
-    return `Partial take profit: at ${formatEnUsNumber(this.partialTpMinUpnlPercent!, 4)}% of margin, close ${formatEnUsNumber(this.partialTpAmountPercent!, 4)}% of size${pricePart}${taken}`;
+    const rocPct = (this.partialTpRocThreshold! * 100).toFixed(4);
+    const cycle = this.partialTpRepeatCycle ? "repeat" : "once";
+    const lines = [
+      `Partial TP SR+ROC: close ${formatEnUsNumber(this.partialTpAmountPercent!, 4)}% when SR range ≥ ${formatEnUsNumber(this.partialTpSrRangePercent!, 4)}% and ROC ${rocPct}% | re-add at ROM ≤ ${formatEnUsNumber(this.partialTpReaddRomPercent!, 4)}% (${cycle})`,
+    ];
+    if (this.currActivePosition && this.partialReaddArmed) {
+      const pricePart =
+        this.currPartialReaddPrice != null
+          ? ` → ${formatEnUsNumber(this.currPartialReaddPrice, fd)}`
+          : "";
+      lines.push(`Re-add armed${pricePart}`);
+    } else if (this.currActivePosition && this.partialCycleDidPartial) {
+      lines.push(this.partialTpRepeatCycle ? "Waiting for next SR+ROC scale-out" : "Cycle complete (once)");
+    }
+    return lines.join("\n");
   }
 
   /**
@@ -1151,13 +1342,25 @@ class CombBotInstance {
   }
 
   /**
-   * Set bad-entry ROC thresholds. Inputs are percents (e.g. 0.6 = 0.6%), stored as fractions.
-   * 0 or invalid disables that side.
+   * Set bad-entry ROC max (too strong). Inputs are percents (e.g. 0.6 = 0.6%), stored as fractions.
+   * 0 or invalid disables that side's max.
    */
   applyBadEntryRocFilter(longPct: number, shortPct: number): void {
     const filter = ensureWorkingFilter(this.badEntryFilters);
     filter.longHighThreshold = Number.isFinite(longPct) && longPct > 0 ? longPct / 100 : undefined;
     filter.shortLowThreshold = Number.isFinite(shortPct) && shortPct > 0 ? shortPct / 100 : undefined;
+    this.badEntryFilters = pruneEmptyFilters(this.badEntryFilters);
+    this.syncBadEntryLegacyFields();
+  }
+
+  /**
+   * Set bad-entry ROC min (too weak). Inputs are percents (e.g. 0.3 = 0.3%), stored as fractions.
+   * Match when rocHigh < min (long) or |rocLow| < min (short). 0 or invalid disables that side's min.
+   */
+  applyBadEntryRocMinFilter(longPct: number, shortPct: number): void {
+    const filter = ensureWorkingFilter(this.badEntryFilters);
+    filter.longHighMinThreshold = Number.isFinite(longPct) && longPct > 0 ? longPct / 100 : undefined;
+    filter.shortLowMinThreshold = Number.isFinite(shortPct) && shortPct > 0 ? shortPct / 100 : undefined;
     this.badEntryFilters = pruneEmptyFilters(this.badEntryFilters);
     this.syncBadEntryLegacyFields();
   }
@@ -1620,8 +1823,7 @@ class CombBotInstance {
       this.tpPbFixedPrice = undefined;
       this.currStopLossPrice = undefined;
       this.currTakeProfitPrice = undefined;
-      this.currPartialTpPrice = undefined;
-      this.partialTpTaken = false;
+      this.resetPartialCycleState();
       this.resetBadEntryTracking();
 
       if (this.stopIfFixedBankrollBelowMargin()) {
@@ -1703,6 +1905,7 @@ class CombBotInstance {
     this.nextEntryAllowedAtMs = undefined;
     this.resetTrailingStopTracking();
     this.beginTrailCut(trigger);
+    this.beginPartialCycle(entryAvgPrice);
     this.resetBadEntryTracking();
     this.tpPbPercent = 0;
     this.tpPbFixedPrice = undefined;
