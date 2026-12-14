@@ -889,7 +889,7 @@ class CombinationBot {
         para,
         "/reopt_ls — List all symbols with time until next reoptimization.",
         para,
-        "/trigger_tools_rc all|{SYMBOL} — Start a trail-multiplier optimization run on the backtest dashboard using live instance params (start=runStart, end=now, tag=RC_DD-MM-YYYY UTC).",
+        "/trigger_tools_rc all|{SYMBOL} — Start a trail-multiplier optimization run on the backtest dashboard using live instance params (start=runStart, end=now, optimization loop start from the instance, tag=RC_DD-MM-YYYY UTC).",
       ].join("\n");
     }
 

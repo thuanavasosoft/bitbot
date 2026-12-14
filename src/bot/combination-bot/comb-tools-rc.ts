@@ -11,6 +11,7 @@ export function formatToolsRcTag(now: Date = new Date()): string {
 
 /**
  * Build a trail-multiplier optimization run body from a live CombBotInstance.
+ * Passes the instance optimization-loop origin so reoptimizations land on the live grid.
  * Does not include reoptDelay* fields (live preventReoptClose is unrelated).
  */
 export function buildToolsRcRunRequest(
@@ -52,6 +53,10 @@ export function buildToolsRcRunRequest(
     triggerBufferPercentage: inst.triggerBufferPercentage,
     tag: formatToolsRcTag(now),
   };
+
+  if (inst.optimizationLoopStartTimeMs != null && inst.optimizationLoopStartTimeMs > 0) {
+    body.optimizationLoopStartTime = new Date(inst.optimizationLoopStartTimeMs).toISOString();
+  }
 
   if (inst.tradeMarginMode === "percent_balance") {
     if (

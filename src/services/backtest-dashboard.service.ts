@@ -11,6 +11,8 @@ export type TrailMultiplierOptimizationRunCreateBody = {
   endTime: string;
   updateIntervalMinutes: number;
   optimizationWindowMinutes: number;
+  /** Reoptimization grid origin. Omit to space reoptimizations from startTime. */
+  optimizationLoopStartTime?: string;
   trailingAtrLength: number;
   trailMultiplierMin: number;
   trailMultiplierMax: number;
