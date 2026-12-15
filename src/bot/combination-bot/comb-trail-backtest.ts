@@ -1,10 +1,10 @@
 import bn from "bignumber.js";
-import { BacktestRunSummary, Candle, SignalParams } from "../auto-adjust-bot/types";
-import { calculateSharpeRatio } from "../auto-adjust-bot/sharpe";
+import { BacktestRunSummary, Candle, SignalParams } from "./comb-trail-backtest-types";
+import { calculateSharpeRatio } from "./comb-sharpe";
 
 type Side = "long" | "short";
 
-export type TailMultRunBacktestArgs = {
+export type TrailBacktestEngineArgs = {
   symbol: string;
   interval?: "1m";
   requestedStartTime: string;
@@ -827,7 +827,7 @@ export function _runBacktestInternalConsistencyTest(): void {
     price = close;
   }
 
-  const args: TailMultRunBacktestArgs = {
+  const args: TrailBacktestEngineArgs = {
     symbol: "TESTUSDT",
     interval: "1m",
     requestedStartTime: new Date(candles[0].openTime).toISOString(),
@@ -861,7 +861,7 @@ export function _runBacktestInternalConsistencyTest(): void {
   assertTracesEqual(traceA, traceB);
 }
 
-function runBacktestReferenceEngineTrace(args: TailMultRunBacktestArgs): { trace: RefTracePoint[] } {
+function runBacktestReferenceEngineTrace(args: TrailBacktestEngineArgs): { trace: RefTracePoint[] } {
   const {
     candles,
     trailingAtrLength,
@@ -917,7 +917,7 @@ function runBacktestReferenceEngineTrace(args: TailMultRunBacktestArgs): { trace
 }
 
 function runBacktestWithTrace(
-  args: TailMultRunBacktestArgs
+  args: TrailBacktestEngineArgs
 ): { summary: BacktestRunSummary; trace: RefTracePoint[]; perBarReturns: number[] } {
   const {
     symbol,
@@ -1053,12 +1053,12 @@ function runBacktestWithTrace(
   return { summary, trace: st.trace, perBarReturns: st.perBarReturns };
 }
 
-export function tmobRunBacktest(args: TailMultRunBacktestArgs): BacktestRunSummary {
+export function runTrailBacktest(args: TrailBacktestEngineArgs): BacktestRunSummary {
   const { summary } = runBacktestWithTrace(args);
   return summary;
 }
 
-export function runBacktestWithReturns(args: TailMultRunBacktestArgs): {
+export function runBacktestWithReturns(args: TrailBacktestEngineArgs): {
   summary: BacktestRunSummary;
   perBarReturns: number[];
 } {

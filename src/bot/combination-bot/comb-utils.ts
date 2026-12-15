@@ -1,6 +1,6 @@
 import ExchangeService from "@/services/exchange-service/exchange-service";
-import { runBacktestPool } from "@/bot/trail-multiplier-optimization-bot/tmob-backtest-worker-pool";
-import type { TMOBRunBacktestArgs } from "@/bot/trail-multiplier-optimization-bot/tmob-types";
+import { runBacktestPool } from "./comb-trail-backtest-pool";
+import type { TrailBacktestArgs } from "./comb-trail-backtest-types";
 import { withRetries, isTransientError } from "./comb-retry";
 import BigNumber from "bignumber.js";
 import { formatFeeAwarePnLLine } from "@/utils/strings.util";
@@ -154,7 +154,7 @@ class CombUtils {
       close: c.closePrice,
       volume: c.volume,
     }));
-    const sharedArgs: Omit<TMOBRunBacktestArgs, "trailMultiplier"> = {
+    const sharedArgs: Omit<TrailBacktestArgs, "trailMultiplier"> = {
       margin: this.bot.margin,
       leverage: this.bot.leverage,
       symbol: this.bot.symbol,

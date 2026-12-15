@@ -68,3 +68,23 @@ export type BacktestRunSummary = {
   /** Total backtest execution time in milliseconds. */
   runDurationMs?: number;
 };
+
+export type TickRoundMode = "up" | "down" | "nearest";
+
+export type TrailBacktestArgs = {
+  symbol: string;
+  interval?: "1m";
+  requestedStartTime: string;
+  requestedEndTime: string;
+  margin?: number;
+  leverage?: number;
+  candles: Candle[];
+  endCandle?: Candle;
+  trailingAtrLength: number;
+  highestLookback: number;
+  trailMultiplier: number;
+  signalParams: SignalParams;
+  triggerBufferPercentage: number;
+  tickSize?: number;
+  pricePrecision?: number;
+};

@@ -99,7 +99,7 @@ export interface CombSignalParams {
   N: number;
   atr_len?: number;
   K?: number;
-  /** Kept for TMOB optimization warmup compatibility. */
+  /** Kept for trail-multiplier optimization warmup compatibility. */
   ema_period?: number;
   /** Min |rocHigh| since entry to count as impulse (long). Default 0.006. */
   consolidation_impulse_roc_long?: number;

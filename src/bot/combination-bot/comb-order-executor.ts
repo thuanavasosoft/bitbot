@@ -4,7 +4,7 @@ import BigNumber from "bignumber.js";
 import { withRetries, isTransientError } from "./comb-retry";
 import type { IClosePositionMsgToCopyTrader, IOpenPositionMsgToCopyTrader, IOrderFillUpdate } from "./comb-types";
 import type CombBotInstance from "./comb-bot-instance";
-import { createSettleOnce } from "../trail-multiplier-optimization-bot/tmob-order-executor";
+import { createSettleOnce } from "./comb-settle-once";
 import { generateRandomString } from "@/utils/strings.util";
 
 class CombOrderExecutor {

@@ -1,38 +1,38 @@
 /**
- * Worker thread entry for TMOB backtest. Receives shared args + trail multiplier,
- * runs tmobRunBacktest, posts back { trailMultiplier, totalPnL }.
- * Used by tmob-backtest-worker-pool to parallelize optimization across CPU cores.
+ * Worker thread entry for trail backtest. Receives shared args + trail multiplier,
+ * runs runTrailBacktest, posts back { trailMultiplier, totalPnL }.
+ * Used by comb-trail-backtest-pool to parallelize optimization across CPU cores.
  */
 
 import { parentPort } from "worker_threads";
-import { tmobRunBacktest } from "./tmob-backtest";
-import type { TMOBRunBacktestArgs } from "./tmob-types";
+import { runTrailBacktest } from "./comb-trail-backtest";
+import type { TrailBacktestArgs } from "./comb-trail-backtest-types";
 
-export type TMOBWorkerRunPayload = {
+export type TrailBacktestWorkerRunPayload = {
   type: "runBatch";
-  sharedArgs: Omit<TMOBRunBacktestArgs, "trailMultiplier">;
+  sharedArgs: Omit<TrailBacktestArgs, "trailMultiplier">;
   jobs: Array<{ jobId: number; trailMultiplier: number }>;
 };
 
-export type TMOBWorkerResultPayload = {
+export type TrailBacktestWorkerResultPayload = {
   type: "batchResult";
   results: Array<{ jobId: number; trailMultiplier: number; totalPnL: number }>;
 };
 
-export type TMOBWorkerErrorPayload = {
+export type TrailBacktestWorkerErrorPayload = {
   type: "error";
   jobId: number;
   trailMultiplier: number;
   error: string;
 };
 
-function runBatch(payload: TMOBWorkerRunPayload): void {
+function runBatch(payload: TrailBacktestWorkerRunPayload): void {
   const { sharedArgs, jobs } = payload;
   const results: Array<{ jobId: number; trailMultiplier: number; totalPnL: number }> = [];
 
   for (const { jobId, trailMultiplier } of jobs) {
     try {
-      const backtestResult = tmobRunBacktest({
+      const backtestResult = runTrailBacktest({
         ...sharedArgs,
         trailMultiplier,
         withLogs: true,
@@ -49,18 +49,18 @@ function runBatch(payload: TMOBWorkerRunPayload): void {
         jobId,
         trailMultiplier,
         error: errorMessage,
-      } satisfies TMOBWorkerErrorPayload);
+      } satisfies TrailBacktestWorkerErrorPayload);
     }
   }
 
   parentPort?.postMessage({
     type: "batchResult",
     results,
-  } satisfies TMOBWorkerResultPayload);
+  } satisfies TrailBacktestWorkerResultPayload);
   process.exit(0);
 }
 
-parentPort?.on("message", (payload: TMOBWorkerRunPayload) => {
+parentPort?.on("message", (payload: TrailBacktestWorkerRunPayload) => {
   if (payload.type === "runBatch") {
     runBatch(payload);
   }

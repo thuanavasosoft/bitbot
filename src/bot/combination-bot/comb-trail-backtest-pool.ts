@@ -1,5 +1,5 @@
 /**
- * Worker pool to run TMOB backtests in parallel across CPU cores.
+ * Worker pool to run trail backtests in parallel across CPU cores.
  * Distributes trail multiplier values across worker threads and aggregates results.
  */
 
@@ -7,8 +7,8 @@ import { Worker } from "worker_threads";
 import { cpus } from "os";
 import path from "path";
 import { fileURLToPath } from "url";
-import type { TMOBRunBacktestArgs } from "./tmob-types";
-import type { TMOBWorkerRunPayload, TMOBWorkerResultPayload, TMOBWorkerErrorPayload } from "./tmob-backtest-worker";
+import type { TrailBacktestArgs } from "./comb-trail-backtest-types";
+import type { TrailBacktestWorkerRunPayload, TrailBacktestWorkerResultPayload, TrailBacktestWorkerErrorPayload } from "./comb-trail-backtest-worker";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -23,7 +23,7 @@ export type BacktestJobResult = { trailMultiplier: number; totalPnL: number };
  * @returns Array of { trailMultiplier, totalPnL } in arbitrary order
  */
 export async function runBacktestPool(
-  sharedArgs: Omit<TMOBRunBacktestArgs, "trailMultiplier">,
+  sharedArgs: Omit<TrailBacktestArgs, "trailMultiplier">,
   trailMultipliers: number[]
 ): Promise<BacktestJobResult[]> {
   if (trailMultipliers.length === 0) {
@@ -42,7 +42,7 @@ export async function runBacktestPool(
     jobAssignments[index % numWorkers].push({ jobId: index, trailMultiplier });
   });
 
-  const workerPath = path.join(__dirname, "tmob-backtest-worker.js");
+  const workerPath = path.join(__dirname, "comb-trail-backtest-worker.js");
   const actualWorkers = Math.min(numWorkers, trailMultipliers.length);
 
   const results: BacktestJobResult[] = new Array(numJobs);
@@ -59,7 +59,7 @@ export async function runBacktestPool(
         execArgv: [],
       });
 
-      worker.on("message", (payload: TMOBWorkerResultPayload | TMOBWorkerErrorPayload) => {
+      worker.on("message", (payload: TrailBacktestWorkerResultPayload | TrailBacktestWorkerErrorPayload) => {
         if (payload.type === "batchResult") {
           for (const r of payload.results) {
             results[r.jobId] = { trailMultiplier: r.trailMultiplier, totalPnL: r.totalPnL };
@@ -84,7 +84,7 @@ export async function runBacktestPool(
         }
       });
 
-      const payload: TMOBWorkerRunPayload = {
+      const payload: TrailBacktestWorkerRunPayload = {
         type: "runBatch",
         sharedArgs,
         jobs,
@@ -100,7 +100,7 @@ export async function runBacktestPool(
   if (errors.length > 0) {
     const firstError = errors[0];
     throw new Error(
-      `TMOB backtest worker error (${errors.length} job(s) failed): ${firstError.error} (trailMultiplier=${firstError.trailMultiplier})`
+      `trail backtest worker error (${errors.length} job(s) failed): ${firstError.error} (trailMultiplier=${firstError.trailMultiplier})`
     );
   }
 

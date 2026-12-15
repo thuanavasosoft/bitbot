@@ -3,7 +3,7 @@ import { ICandleInfo, IPosition, IWSOrderUpdate, TPositionSide } from "@/service
 import BigNumber from "bignumber.js";
 import { withRetries, isTransientError } from "../comb-retry";
 import type CombBotInstance from "../comb-bot-instance";
-import { TickRoundMode } from "@/bot/trail-multiplier-optimization-bot/tmob-states/tmob-wait-for-resolve.state";
+import { TickRoundMode } from "../comb-trail-backtest-types";
 import { EEventBusEventType } from "@/utils/event-bus.util";
 import { CombClosedExitReason, IClosePositionMsgToCopyTrader, JustManuallyClosedBy } from "../comb-types";
 import { COMB_DEFAULT_SIGNAL_PARAMS } from "../comb-utils";
