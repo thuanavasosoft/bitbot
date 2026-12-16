@@ -1,16 +1,15 @@
 /**
- * Worker thread entry for trail backtest. Receives shared args + trail multiplier,
- * runs runTrailBacktest, posts back { trailMultiplier, totalPnL }.
+ * Worker thread entry for the trail-multiplier objective. Receives the shared args of one window and a batch of
+ * multipliers, runs the dashboard engine (comb-trail-backtest.ts), posts back { trailMultiplier, totalPnL }.
  * Used by comb-trail-backtest-pool to parallelize optimization across CPU cores.
  */
 
 import { parentPort } from "worker_threads";
-import { runTrailBacktest } from "./comb-trail-backtest";
-import type { TrailBacktestArgs } from "./comb-trail-backtest-types";
+import { runTrailObjectiveBatch, type TrailObjectiveSharedArgs } from "./comb-trail-backtest";
 
 export type TrailBacktestWorkerRunPayload = {
   type: "runBatch";
-  sharedArgs: Omit<TrailBacktestArgs, "trailMultiplier">;
+  sharedArgs: TrailObjectiveSharedArgs;
   jobs: Array<{ jobId: number; trailMultiplier: number }>;
 };
 
@@ -28,35 +27,23 @@ export type TrailBacktestWorkerErrorPayload = {
 
 function runBatch(payload: TrailBacktestWorkerRunPayload): void {
   const { sharedArgs, jobs } = payload;
-  const results: Array<{ jobId: number; trailMultiplier: number; totalPnL: number }> = [];
-
-  for (const { jobId, trailMultiplier } of jobs) {
-    try {
-      const backtestResult = runTrailBacktest({
-        ...sharedArgs,
-        trailMultiplier,
-        withLogs: true,
-      });
-      results.push({
-        jobId,
-        trailMultiplier,
-        totalPnL: backtestResult.totalPnL,
-      });
-    } catch (err) {
-      const errorMessage = err instanceof Error ? err.message : String(err);
+  try {
+    const out = runTrailObjectiveBatch(sharedArgs, jobs.map((j) => j.trailMultiplier));
+    parentPort?.postMessage({
+      type: "batchResult",
+      results: jobs.map((j, i) => ({ jobId: j.jobId, trailMultiplier: j.trailMultiplier, totalPnL: out[i].totalPnL })),
+    } satisfies TrailBacktestWorkerResultPayload);
+  } catch (err) {
+    const errorMessage = err instanceof Error ? err.message : String(err);
+    for (const j of jobs) {
       parentPort?.postMessage({
         type: "error",
-        jobId,
-        trailMultiplier,
+        jobId: j.jobId,
+        trailMultiplier: j.trailMultiplier,
         error: errorMessage,
       } satisfies TrailBacktestWorkerErrorPayload);
     }
   }
-
-  parentPort?.postMessage({
-    type: "batchResult",
-    results,
-  } satisfies TrailBacktestWorkerResultPayload);
   process.exit(0);
 }
 

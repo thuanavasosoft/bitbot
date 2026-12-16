@@ -1,13 +1,20 @@
 import ExchangeService from "@/services/exchange-service/exchange-service";
 import { runBacktestPool } from "./comb-trail-backtest-pool";
-import type { TrailBacktestArgs } from "./comb-trail-backtest-types";
+import {
+  buildTrailObjectiveArgs,
+  pickBestTrailMultiplier,
+  sliceObjectiveCandles,
+  trailMultiplierCandidates,
+  trailObjectiveWindow,
+  type TrailObjectiveConfig,
+} from "./comb-trail-backtest";
 import { withRetries, isTransientError } from "./comb-retry";
 import BigNumber from "bignumber.js";
 import { formatFeeAwarePnLLine } from "@/utils/strings.util";
 import { calc_UnrealizedPnl } from "@/utils/maths.util";
 import type CombBotInstance from "./comb-bot-instance";
 import type { CombSignalParams } from "./comb-types";
-import type { IPosition } from "@/services/exchange-service/exchange-type";
+import type { ICandleInfo, IPosition } from "@/services/exchange-service/exchange-type";
 
 export const COMB_DEFAULT_SIGNAL_PARAMS: Omit<CombSignalParams, "N"> = {
   atr_len: 14,
@@ -133,59 +140,55 @@ class CombUtils {
     endFetchCandles.setMilliseconds(0);
     this.bot.lastOptimizationAtMs = endFetchCandles.getTime();
     snapCombLastOptimizationToSchedule(this.bot, endFetchCandles.getTime());
-    const optimizationWindowStartDate = new Date(
-      endFetchCandles.getTime() - (this.bot.optimizationWindowMinutes + this.bot.warmupBars) * 60 * 1000
+    // Window end is the reoptimization boundary (the grid slot when OPTIMIZATION_LOOP_START_TIME is set),
+    // exactly like the dashboard walk-forward. See comb-trail-backtest.ts.
+    const windowEndMs = this.bot.lastOptimizationAtMs;
+    const objectiveCfg: TrailObjectiveConfig = {
+      symbol: this.bot.symbol,
+      margin: this.bot.configuredMargin,
+      ...(this.bot.tradeMarginMode === "percent_balance" &&
+        this.bot.marginPercentOfBalance != null && { marginPercentOfBalance: this.bot.marginPercentOfBalance }),
+      startingBalance: this.bot.startingBalance ?? this.bot.configuredMargin * 10,
+      leverage: this.bot.leverage,
+      signalN: this.bot.nSignal,
+      trailingAtrLength: this.bot.trailingAtrLength,
+      optimizationWindowMinutes: this.bot.optimizationWindowMinutes,
+      triggerBufferPercentage: this.bot.triggerBufferPercentage,
+      tickSize: this.bot.symbolInfo?.tickSize ?? this.bot.tickSize,
+      pricePrecision: this.bot.pricePrecision,
+      leverageBrackets: this.bot.symbolInfo?.leverageBrackets ?? [],
+    };
+    if (!objectiveCfg.leverageBrackets.length) {
+      console.warn(`[COMB] ${this.bot.symbol}: no leverage brackets from the exchange; objective liquidation may differ from the dashboard.`);
+    }
+    const win = trailObjectiveWindow(objectiveCfg, windowEndMs);
+    const filteredCandles = await this._fetchObjectiveCandles(win.warmupStartMs, windowEndMs);
+    const objectiveCandles = sliceObjectiveCandles(
+      filteredCandles.map((c) => ({
+        openTime: c.openTime,
+        closeTime: c.closeTime,
+        open: c.openPrice,
+        high: c.highPrice,
+        low: c.lowPrice,
+        close: c.closePrice,
+        volume: c.volume,
+      })),
+      win,
     );
-
-    await this.bot.combCandles.ensurePopulated();
-    const filteredCandles = await this.bot.combCandles.getCandles(optimizationWindowStartDate, endFetchCandles);
+    const expectedBars = Math.round((windowEndMs - win.warmupStartMs) / 60_000);
+    if (objectiveCandles.length !== expectedBars) {
+      console.warn(`[COMB] ${this.bot.symbol}: objective has ${objectiveCandles.length} candles, expected ${expectedBars} (exchange gaps?).`);
+    }
 
     const { min: multMin, max: multMax } = this.bot.trailMultiplierBounds;
     const step = Number.isFinite(this.bot.trailBoundStepSize) && this.bot.trailBoundStepSize > 0 ? this.bot.trailBoundStepSize : 1;
-    const numSteps = Math.max(1, Math.floor((multMax - multMin) / step) + 1);
-    const trailMultipliers = Array.from({ length: numSteps }, (_, i) => Math.min(multMin + i * step, multMax));
-
-    const formattedCandles = filteredCandles.map(c => ({
-      openTime: c.openTime,
-      closeTime: c.closeTime,
-      open: c.openPrice,
-      high: c.highPrice,
-      low: c.lowPrice,
-      close: c.closePrice,
-      volume: c.volume,
-    }));
-    const sharedArgs: Omit<TrailBacktestArgs, "trailMultiplier"> = {
-      margin: this.bot.margin,
-      leverage: this.bot.leverage,
-      symbol: this.bot.symbol,
-      interval: "1m" as const,
-      requestedStartTime: optimizationWindowStartDate.toISOString(),
-      requestedEndTime: endFetchCandles.toISOString(),
-      candles: formattedCandles,
-      endCandle: formattedCandles[formattedCandles.length - 1],
-      trailingAtrLength: this.bot.trailingAtrLength,
-      highestLookback: this.bot.trailingHighestLookback,
-      signalParams: {
-        N: this.bot.nSignal,
-        atr_len: COMB_DEFAULT_SIGNAL_PARAMS.atr_len,
-        K: COMB_DEFAULT_SIGNAL_PARAMS.K,
-        ema_period: COMB_DEFAULT_SIGNAL_PARAMS.ema_period,
-      },
-      tickSize: this.bot.tickSize,
-      pricePrecision: this.bot.pricePrecision,
-      triggerBufferPercentage: this.bot.triggerBufferPercentage,
-    };
+    const trailMultipliers = trailMultiplierCandidates(multMin, multMax, step);
+    const sharedArgs = buildTrailObjectiveArgs(objectiveCfg, win, objectiveCandles);
 
     const results = await runBacktestPool(sharedArgs, trailMultipliers);
-
-    let bestTrailMultiplier = multMin;
-    let bestTotalPnL = Number.NEGATIVE_INFINITY;
-    for (const { trailMultiplier, totalPnL } of results) {
-      if (totalPnL > bestTotalPnL) {
-        bestTotalPnL = totalPnL;
-        bestTrailMultiplier = trailMultiplier;
-      }
-    }
+    const best = pickBestTrailMultiplier(results);
+    const bestTrailMultiplier = best?.trailMultiplier ?? multMin;
+    const bestTotalPnL = best?.totalPnL ?? Number.NEGATIVE_INFINITY;
 
     this.bot.currTrailMultiplier = bestTrailMultiplier;
 
@@ -199,6 +202,37 @@ New trail multiplier: ${this.bot.currTrailMultiplier}
 Total pnl: ${bestTotalPnL.toFixed(3)} USDT
 Candles used: ${filteredCandles.length}
 Optimization duration: ${(finishedOptimizationDate.getTime() - startOptimizationDate.getTime()).toLocaleString()} ms`);
+  }
+
+  /**
+   * Loads [startMs, endMs) straight from the exchange (not the live ring buffer, whose newest bar can still be
+   * forming), and waits briefly for the last closed bar (endMs − 1m), which Binance sometimes returns late.
+   */
+  private async _fetchObjectiveCandles(startMs: number, endMs: number): Promise<ICandleInfo[]> {
+    const lastOpenMs = endMs - 60_000;
+    let candles: ICandleInfo[] = [];
+    for (let attempt = 0; attempt < 6; attempt++) {
+      const raw = await withRetries(
+        () => ExchangeService.getCandles(this.bot.symbol, new Date(startMs), new Date(endMs), "1Min"),
+        {
+          label: "[COMB] getCandles (objective)",
+          retries: 5,
+          minDelayMs: 5000,
+          isTransientError,
+          onRetry: ({ attempt: a, delayMs, error, label }) =>
+            console.warn(`${label} retrying (attempt=${a}, delayMs=${delayMs}):`, error),
+        }
+      );
+      const byOpen = new Map<number, ICandleInfo>();
+      for (const c of raw) {
+        if (c != null && c.openTime != null && c.openTime >= startMs && c.openTime < endMs) byOpen.set(c.openTime, c);
+      }
+      candles = [...byOpen.values()].sort((a, b) => a.openTime - b.openTime);
+      if (candles.length && candles[candles.length - 1].openTime >= lastOpenMs) return candles;
+      await new Promise((resolve) => setTimeout(resolve, 10_000));
+    }
+    console.warn(`[COMB] ${this.bot.symbol}: last objective candle ${toIso(lastOpenMs)} still missing after retries.`);
+    return candles;
   }
 
   async getExchFreeUsdtBalance(): Promise<BigNumber> {

@@ -434,7 +434,17 @@ class BinanceExchange implements IExchangeInstance {
       (filter): filter is FuturesSymbolMinNotionalFilter => filter.filterType === "MIN_NOTIONAL"
     );
 
+    const tickSize = Number(info.filters.find((f): f is SymbolPriceFilter => f.filterType === "PRICE_FILTER")?.tickSize);
+    const brackets = (symbolLeverageBracket?.brackets ?? []).map((b) => ({
+      notionalFloor: Number(b.notionalFloor),
+      notionalCap: Number(b.notionalCap),
+      initialLeverage: Number(b.initialLeverage),
+      maintMarginRatio: Number(b.maintMarginRatio),
+    }));
+
     return {
+      tickSize: Number.isFinite(tickSize) && tickSize > 0 ? tickSize : undefined,
+      leverageBrackets: brackets,
       pricePrecision,
       basePrecision: info.quantityPrecision,
       quotePrecision: info.quotePrecision,

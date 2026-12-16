@@ -7,7 +7,7 @@ import { Worker } from "worker_threads";
 import { cpus } from "os";
 import path from "path";
 import { fileURLToPath } from "url";
-import type { TrailBacktestArgs } from "./comb-trail-backtest-types";
+import type { TrailObjectiveSharedArgs } from "./comb-trail-backtest";
 import type { TrailBacktestWorkerRunPayload, TrailBacktestWorkerResultPayload, TrailBacktestWorkerErrorPayload } from "./comb-trail-backtest-worker";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -23,7 +23,7 @@ export type BacktestJobResult = { trailMultiplier: number; totalPnL: number };
  * @returns Array of { trailMultiplier, totalPnL } in arbitrary order
  */
 export async function runBacktestPool(
-  sharedArgs: Omit<TrailBacktestArgs, "trailMultiplier">,
+  sharedArgs: TrailObjectiveSharedArgs,
   trailMultipliers: number[]
 ): Promise<BacktestJobResult[]> {
   if (trailMultipliers.length === 0) {

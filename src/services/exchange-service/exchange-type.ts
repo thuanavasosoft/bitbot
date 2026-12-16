@@ -133,6 +133,17 @@ export interface ISymbolInfo {
   maxMktOrderQty: number;
   maxLimitOrderQty: number;
   maintenanceMarginRate: number;
+  /** PRICE_FILTER tick size (Binance). Optional: adapters without it fall back to 10^-pricePrecision. */
+  tickSize?: number;
+  /** Full leverage/notional brackets (Binance), as the backtest-dashboard engine uses them for liquidation. */
+  leverageBrackets?: ILeverageBracket[];
+}
+
+export interface ILeverageBracket {
+  notionalFloor: number;
+  notionalCap: number;
+  initialLeverage: number;
+  maintMarginRatio: number;
 }
 
 export interface IGetPositionHistoryParams {

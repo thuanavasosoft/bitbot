@@ -137,6 +137,8 @@ class CombBotInstance {
   symbol: string;
   leverage: number;
   margin: number;
+  /** MARGIN from env, never compounded. The trail-multiplier objective uses it, like the dashboard run's margin. */
+  configuredMargin: number;
   /**
    * `percent_balance`: paper equity the book started from.
    * `fixed`: balance cap. Profits cannot raise equity above this.
@@ -385,6 +387,7 @@ class CombBotInstance {
     this.symbol = config.SYMBOL;
     this.leverage = config.LEVERAGE;
     this.margin = config.MARGIN;
+    this.configuredMargin = config.MARGIN;
     this.tradeMarginMode = config.MARGIN_TRADE_MODE;
     const startingBalance = config.STARTING_BALANCE;
     if (this.tradeMarginMode === "fixed") {
