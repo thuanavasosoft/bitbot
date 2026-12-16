@@ -46,32 +46,19 @@ function formatEnUsNumber(n: number, maxFractionDigits: number): string {
   });
 }
 
-function formatApproxPnlUsdt(pnl: number): string {
-  const icon = pnl >= 0 ? "🟩" : "🟥";
-  return `${icon} ${pnl.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })} USDT`;
-}
-
 function pnlSignIcon(pnl: number): string {
   return pnl >= 0 ? "🟩" : "🟥";
 }
 
-/** Adverse market exit: long sells ~0.1% below TP; short buys ~0.1% above TP. */
-const TP_PB_EXIT_SLIPPAGE_FRAC = 0.001;
+/** Adverse fill fraction used for simulated fills (virtual entries, partial TP). */
+const ADVERSE_SLIPPAGE_FRAC = 0.001;
 
-function tpPbAdverseSlippageExitPrice(side: TPositionSide, tp: number, pricePrecision: number): number {
-  const raw =
-    side === "long"
-      ? tp * (1 - TP_PB_EXIT_SLIPPAGE_FRAC)
-      : tp * (1 + TP_PB_EXIT_SLIPPAGE_FRAC);
-  return quantizePriceByPrecision(raw, pricePrecision, "half");
-}
-
-/** Adverse virtual entry vs reference: long fills ~0.1% above; short ~0.1% below (same frac as TP_PB exit). */
+/** Adverse virtual entry vs reference: long fills ~0.1% above; short ~0.1% below. */
 function adverseSlippageEntryAvgPrice(side: TPositionSide, refPrice: number, pricePrecision: number): number {
   const raw =
     side === "long"
-      ? refPrice * (1 + TP_PB_EXIT_SLIPPAGE_FRAC)
-      : refPrice * (1 - TP_PB_EXIT_SLIPPAGE_FRAC);
+      ? refPrice * (1 + ADVERSE_SLIPPAGE_FRAC)
+      : refPrice * (1 - ADVERSE_SLIPPAGE_FRAC);
   return quantizePriceByPrecision(raw, pricePrecision, "half");
 }
 
@@ -89,6 +76,7 @@ const EXIT_REASON_DISPLAY = new Map<string, string>([
   ["skip_virtual_open", "skip virtual open"],
   ["hard_take_profit", "hard take profit"],
   ["trail_cut", "trail cut"],
+  ["virtual_trail", "virtual trail"],
 ]);
 
 function formatExitReasonDisplay(exitReason: string): string {
@@ -111,8 +99,6 @@ function justManuallyClosedByFromVirtualExitReason(
       return "close_pos";
     case "minority_prevention":
       return "minority_prevention";
-    case "tp_pullback":
-      return "tp_pb";
     case "margin_stop_loss":
       return "margin_stop_loss";
     case "bad_signal":
@@ -121,12 +107,15 @@ function justManuallyClosedByFromVirtualExitReason(
       return "hard_take_profit";
     case "trail_cut":
       return "trail_cut";
+    case "virtual_trail":
+      return "virtual_trail";
     case "skip_virtual_open":
       return "skip_virtual_open";
     case "atr_trailing":
     case "signal_change":
     case "end":
     case "liquidation_exit":
+    case "tp_pullback":
       return undefined;
   }
 }
@@ -223,12 +212,13 @@ class CombBotInstance {
    */
   preventReoptClose = false;
   /**
-   * TP_PB v2: percent of the gap between avg price and LTP at command time. 0 = disabled.
-   * Fixed take-profit price is stored in tpPbFixedPrice until disabled or position finalized.
+   * /virt_tm: a multiplier below the live one, for a tighter trail beside the natural trail.
+   * Crossing it closes the exchange position virtually. The natural (blue) trail keeps running
+   * and is what clears the preserved state. Cleared when the position is finalized.
    */
-  tpPbPercent: number = 0;
-  /** Fixed TP price set when /tp_pb runs (does not trail with LTP). */
-  tpPbFixedPrice?: number;
+  virtualTrailMultiplier?: number;
+  /** Stop computed from virtualTrailMultiplier on each trailing update. */
+  virtualTrailStop?: { side: TPositionSide; rawLevel: number; bufferedLevel: number };
   /**
    * Max unrealized loss as % of margin / ROM (from env or /set_sl). Undefined or 0 = disabled.
    * Price move = percent / leverage, matching dashboard `stopLossPercentage`.
@@ -318,7 +308,7 @@ class CombBotInstance {
   pnlHistory: CombPnlHistoryPoint[] = [];
   private botCloseOrderIds = new Set<string>();
 
-  /** Set when position closed via /close_pos or TP_PB; reset after finalizeClosedPosition cleanup. */
+  /** Set when position closed virtually (/close_pos, virtual trail, SL/TP, ...); reset after finalizeClosedPosition cleanup. */
   justManuallyClosedBy?: JustManuallyClosedBy;
 
   /**
@@ -483,6 +473,7 @@ class CombBotInstance {
     this.trailCutBestPrice = undefined;
     this.trailCutStop = undefined;
     this.trailCutArmedFromAdverse = false;
+    this.virtualTrailStop = undefined;
   }
 
   isTrailCutEnabled(): boolean {
@@ -1123,11 +1114,11 @@ class CombBotInstance {
   private srRocSlipFill(side: TPositionSide, closePx: number, isExit: boolean): number {
     const adverse = isExit
       ? side === "long"
-        ? closePx * (1 - TP_PB_EXIT_SLIPPAGE_FRAC)
-        : closePx * (1 + TP_PB_EXIT_SLIPPAGE_FRAC)
+        ? closePx * (1 - ADVERSE_SLIPPAGE_FRAC)
+        : closePx * (1 + ADVERSE_SLIPPAGE_FRAC)
       : side === "long"
-        ? closePx * (1 + TP_PB_EXIT_SLIPPAGE_FRAC)
-        : closePx * (1 - TP_PB_EXIT_SLIPPAGE_FRAC);
+        ? closePx * (1 + ADVERSE_SLIPPAGE_FRAC)
+        : closePx * (1 - ADVERSE_SLIPPAGE_FRAC);
     return this.quantizeToTick(adverse, side === "long" ? (isExit ? "down" : "up") : isExit ? "up" : "down");
   }
 
@@ -1431,92 +1422,82 @@ class CombBotInstance {
     await this.combCandleWatcher.refreshChart();
   }
 
+  /** Multiplier steering the natural trail right now (temp lock from prevent_reopt_close, else live). */
+  getEffectiveTrailMultiplier(): number {
+    return this.temporaryTrailMultiplier ?? this.trailingStopMultiplier;
+  }
+
+  formatVirtualTrailStatus(): string | null {
+    if (this.virtualTrailMultiplier == null) return null;
+    const stop = this.virtualTrailStop;
+    const price = stop != null ? formatEnUsNumber(stop.bufferedLevel, this.pricePrecision) : "pending";
+    const expected = stop != null ? this.formatExpectedPnl(stop.bufferedLevel) : "";
+    return `Virtual trail (x${this.virtualTrailMultiplier}): ${price}${expected}`;
+  }
+
   /**
-   * TP_PB v2: set a fixed TP at avg + gap×pct (long) or avg − gap×pct (short) from current LTP vs avg.
-   * If LTP is not favorable vs avg (long needs LTP above avg; short needs LTP below avg), only a message is sent — no close, no TP level. percent 0 disables.
+   * /virt_tm: set a virtual trail multiplier below the current one. 0 removes it.
+   * A cross of the virtual stop closes the exchange position virtually (state stays preserved
+   * until the natural trail is hit). Returns the message also sent to the instance channel.
    */
-  async applyTpPbFromTelegram(value: number): Promise<void> {
+  async applyVirtualTrailFromTelegram(value: number): Promise<{ ok: boolean; msg: string }> {
+    const reply = (ok: boolean, msg: string) => {
+      this.queueMsg(msg);
+      return { ok, msg };
+    };
+
+    if (!Number.isFinite(value) || value < 0) return reply(false, "Virtual trail multiplier must be a non-negative number.");
+
     if (value === 0) {
-      this.tpPbPercent = 0;
-      this.tpPbFixedPrice = undefined;
-      await this.refreshChartAndTrailingLevels();
-      this.queueMsg(`TP_PB disabled for ${this.symbol}.`);
-      return;
+      if (this.virtualTrailMultiplier == null) return reply(false, `No virtual trail multiplier set for ${this.symbol}.`);
+      this.virtualTrailMultiplier = undefined;
+      this.virtualTrailStop = undefined;
+      await this.combCandleWatcher.refreshChart();
+      return reply(true, `Virtual trail multiplier removed for ${this.symbol}.`);
     }
-    if (!Number.isFinite(value) || value < 0) {
-      this.queueMsg("TP_PB: value must be a non-negative number.");
-      return;
-    }
-    if (!this.currActivePosition) {
-      this.queueMsg(`No open position for ${this.symbol}. /tp_pb ignored.`);
-      return;
-    }
-    if (this.currentState !== this.waitForResolveState) {
-      this.queueMsg(`TP_PB requires an open position in resolve state for ${this.symbol}.`);
-      return;
-    }
-    if (this.isClosingPosition) {
-      this.queueMsg(`Cannot set TP_PB for ${this.symbol}: a close is already in progress.`);
-      return;
+
+    if (!this.currActivePosition || this.currentState !== this.waitForResolveState) {
+      return reply(false, `No open position for ${this.symbol}. /virt_tm ignored.`);
     }
     if (this.justManuallyClosedBy) {
-      this.queueMsg(`Cannot set TP_PB for ${this.symbol}: a position was already closed via ${this.justManuallyClosedBy}. Not doing anything..`);
-      return;
+      return reply(false, `Cannot set /virt_tm for ${this.symbol}: position already closed via ${this.justManuallyClosedBy}. Not doing anything.`);
     }
-    const ltp = await getLtpOrMarkPrice(this.symbol);
-    const avg = this.currActivePosition.avgPrice;
-    const side = this.currActivePosition.side;
-    const ltpBn = new BigNumber(ltp);
-    const avgBn = new BigNumber(avg);
+    if (this.isClosingPosition) {
+      return reply(false, `Cannot set /virt_tm for ${this.symbol}: a close is already in progress.`);
+    }
 
-    if (side === "long") {
-      if (ltpBn.lte(avgBn)) {
+    const currMult = this.getEffectiveTrailMultiplier();
+    if (!(value < currMult)) {
+      return reply(false, `Cannot set /virt_tm for ${this.symbol}: ${value} must be lower than the current trail multiplier (${currMult}).`);
+    }
+
+    const prevMult = this.virtualTrailMultiplier;
+    this.virtualTrailMultiplier = value;
+    await this.waitForResolveState.refreshTrailingStopLevels();
+
+    const position = this.currActivePosition;
+    const stop = this.virtualTrailStop;
+    if (position && stop && stop.side === position.side) {
+      const ltp = await getLtpOrMarkPrice(this.symbol);
+      const alreadyCrossed = position.side === "long" ? ltp <= stop.bufferedLevel : ltp >= stop.bufferedLevel;
+      if (alreadyCrossed) {
+        this.virtualTrailMultiplier = prevMult;
+        await this.waitForResolveState.refreshTrailingStopLevels();
         const fd = this.pricePrecision;
-        this.queueMsg(
-          `Cannot set /tp_pb: LTP (${formatEnUsNumber(ltp, fd)}) must be above avg (${formatEnUsNumber(avg, fd)}) for a long. Not doing anything.`
+        return reply(
+          false,
+          `Cannot set /virt_tm ${value} for ${this.symbol}: LTP (${formatEnUsNumber(ltp, fd)}) is already past the virtual stop (${formatEnUsNumber(stop.bufferedLevel, fd)}). Not doing anything.`
         );
-        return;
       }
-      const gap = ltpBn.minus(avgBn);
-      const rawTp = avgBn.plus(gap.times(value).div(100));
-      const tp = quantizePriceByPrecision(rawTp.toNumber(), this.pricePrecision, "half");
-      this.tpPbPercent = value;
-      this.tpPbFixedPrice = tp;
-      const fd = this.pricePrecision;
-      const slipPx = tpPbAdverseSlippageExitPrice("long", tp, this.pricePrecision);
-      const approxPnlTp = calc_UnrealizedPnl(this.currActivePosition, tp);
-      const approxPnlSlip = calc_UnrealizedPnl(this.currActivePosition, slipPx);
-      this.queueMsg(
-        `TP_PB set for ${this.symbol} (long): fixed TP ${formatEnUsNumber(tp, fd)} (${formatEnUsNumber(value, 8)}% of gap ${formatEnUsNumber(gap.toNumber(), fd)} between avg ${formatEnUsNumber(avg, fd)} and LTP ${formatEnUsNumber(ltp, fd)}). Re-run /tp_pb to change.` +
-        `\nApprox. PnL @ TP: ${formatApproxPnlUsdt(approxPnlTp)}` +
-        `\n0.1% slip exit ~${formatEnUsNumber(slipPx, fd)} → approx. PnL: ${formatApproxPnlUsdt(approxPnlSlip)}`
-      );
-      await this.refreshChartAndTrailingLevels();
-      return;
     }
 
-    if (ltpBn.gte(avgBn)) {
-      const fd = this.pricePrecision;
-      this.queueMsg(
-        `Cannot set /tp_pb: LTP (${formatEnUsNumber(ltp, fd)}) must be below avg (${formatEnUsNumber(avg, fd)}) for a short. Not doing anything.`
-      );
-      return;
-    }
-    const gap = avgBn.minus(ltpBn);
-    const rawTp = avgBn.minus(gap.times(value).div(100));
-    const tp = quantizePriceByPrecision(rawTp.toNumber(), this.pricePrecision, "half");
-    this.tpPbPercent = value;
-    this.tpPbFixedPrice = tp;
-    const fd = this.pricePrecision;
-    const slipPx = tpPbAdverseSlippageExitPrice("short", tp, this.pricePrecision);
-    const approxPnlTp = calc_UnrealizedPnl(this.currActivePosition, tp);
-    const approxPnlSlip = calc_UnrealizedPnl(this.currActivePosition, slipPx);
-    this.queueMsg(
-      `TP_PB set for ${this.symbol} (short): fixed TP ${formatEnUsNumber(tp, fd)} (${formatEnUsNumber(value, 8)}% of gap ${formatEnUsNumber(gap.toNumber(), fd)} between avg ${formatEnUsNumber(avg, fd)} and LTP ${formatEnUsNumber(ltp, fd)}). Re-run /tp_pb to change.` +
-      `\nApprox. PnL @ TP: ${formatApproxPnlUsdt(approxPnlTp)}` +
-      `\n0.1% slip exit ~${formatEnUsNumber(slipPx, fd)} → approx. PnL: ${formatApproxPnlUsdt(approxPnlSlip)}`
+    await this.combCandleWatcher.refreshChart();
+    const status = this.formatVirtualTrailStatus() ?? "";
+    return reply(
+      true,
+      `Virtual trail multiplier set to ${value} for ${this.symbol} (current trail multiplier ${currMult}).\n${status}\n` +
+      `Crossing it closes the position virtually. The trailing stop keeps running and clears the state. Removed when the position closes.`
     );
-    await this.refreshChartAndTrailingLevels();
   }
 
   async fetchClosedPositionSnapshot(positionId: number, maxRetries = 5): Promise<IPosition | undefined> {
@@ -1637,6 +1618,7 @@ class CombBotInstance {
       level = this.trailingStopTargets?.bufferedLevel;
     }
     if (exitReason === "trail_cut") level = this.trailCutStop?.bufferedLevel;
+    else if (exitReason === "virtual_trail") level = this.virtualTrailStop?.bufferedLevel;
     else if (exitReason === "margin_stop_loss") level = this.currStopLossPrice;
     else if (exitReason === "hard_take_profit") level = this.currTakeProfitPrice;
     const candidate = level ?? fallbackPrice;
@@ -1825,9 +1807,9 @@ class CombBotInstance {
       this.justManuallyClosedBy = undefined;
       this.virtualCloseNetPnl = undefined;
       this.temporaryTrailMultiplier = undefined;
+      this.virtualTrailMultiplier = undefined;
+      this.virtualTrailStop = undefined;
       this.isPnlRecorded = false;
-      this.tpPbPercent = 0;
-      this.tpPbFixedPrice = undefined;
       this.currStopLossPrice = undefined;
       this.currTakeProfitPrice = undefined;
       this.resetPartialCycleState();
@@ -1914,8 +1896,7 @@ class CombBotInstance {
     this.beginTrailCut(trigger);
     this.beginPartialCycle(entryAvgPrice);
     this.resetBadEntryTracking();
-    this.tpPbPercent = 0;
-    this.tpPbFixedPrice = undefined;
+    this.virtualTrailMultiplier = undefined;
     this.lastEntryTime = entryMs;
     this.numberOfTrades++;
 
@@ -1998,7 +1979,7 @@ class CombBotInstance {
       return;
     }
 
-    const trackSlippage = exitReason === "margin_stop_loss" || exitReason === "hard_take_profit" || exitReason === "trail_cut";
+    const trackSlippage = exitReason === "margin_stop_loss" || exitReason === "hard_take_profit" || exitReason === "trail_cut" || exitReason === "virtual_trail";
     const triggerTs = Date.now();
     const triggerPrice = trackSlippage
       ? this.getCloseSlippageTriggerPrice(exitReason, fallbackTriggerPrice)

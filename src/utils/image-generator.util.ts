@@ -138,7 +138,7 @@ export async function generateImageOfCandlesWithSupportResistance(
   shortTrigger?: number | null,
   trailingStopRaw?: number | null,
   trailingStopBuffered?: number | null,
-  tpPbLevel?: number | null,
+  virtualTrailLevel?: { price: number; multiplier: number } | null,
   takeProfitLevel?: number | { price: number; percent: number } | null,
   marginStopLossLevel?: { price: number, percent: number } | null,
   trailCutMinProfit?: { price: number; percent: number } | null,
@@ -342,19 +342,19 @@ export async function generateImageOfCandlesWithSupportResistance(
     };
   }
 
-  // Fixed TP_PB level (purple) when /tp_pb is set
-  if (tpPbLevel !== null && tpPbLevel !== undefined) {
+  // Virtual trail stop (purple) when /virt_tm is set
+  if (virtualTrailLevel !== null && virtualTrailLevel !== undefined) {
     const tpColor = "#9370DB"; // Purple (MediumPurple)
-    annotations.tpPullback = {
+    annotations.virtualTrail = {
       type: 'line' as any,
-      yMin: tpPbLevel,
-      yMax: tpPbLevel,
+      yMin: virtualTrailLevel.price,
+      yMax: virtualTrailLevel.price,
       borderColor: tpColor,
       borderWidth: 2,
       borderDash: [4, 4],
       label: {
         display: true,
-        content: [`TP PB (fixed): ${tpPbLevel}`],
+        content: [`Virtual Trail (x${virtualTrailLevel.multiplier}): ${virtualTrailLevel.price}`],
         position: "start",
         backgroundColor: tpColor,
         color: "#FFFFFF",

@@ -726,7 +726,7 @@ class CombinationBot {
         `Next reoptimization in: ${formatDurationAsHoursMinutes(Math.floor(getCombNextOptimizationRemainingMs(inst.lastOptimizationAtMs, inst.updateIntervalMinutes, nowMs) / 1000))}`
       );
       lines.push(
-        `Prevent reopt close: ${inst.preventReoptClose ? "on" : "off"}${inst.temporaryTrailMultiplier != null ? ` | Active temp trail: ${inst.temporaryTrailMultiplier}` : ""}`
+        `Prevent reopt close: ${inst.preventReoptClose ? "on" : "off"}${inst.temporaryTrailMultiplier != null ? ` | Active temp trail: ${inst.temporaryTrailMultiplier}` : ""}${inst.virtualTrailMultiplier != null ? ` | Virtual trail: ${inst.virtualTrailMultiplier}` : ""}`
       );
       lines.push(``)
       lines.push(`>>> Runtime Details <<<`)
@@ -873,11 +873,9 @@ class CombinationBot {
         para,
         "/close_pos all|{SYMBOL} — Close position(s) \n(e.g. /close_pos all or /close_pos BTCUSDT).",
         para,
-        "/temp_tm all|{SYMBOL} {value} — Set temporary trail multiplier \n(e.g. /temp_tm all 20). Cleared when position closes.",
+        "/virt_tm all|{SYMBOL} {num} — Virtual trail with multiplier {num} (must be lower than the current one). Crossing it closes the position virtually. The trailing stop still clears the state \n(e.g. /virt_tm all 5). 0 removes it. Cleared when position closes.",
         para,
         "/prevent_reopt_close all|{SYMBOL} [off?] — Keep an open position when reoptimization is due. The current trail multiplier is locked as a temp value until that position closes, and the new multiplier is used on the next position. off disables it.",
-        para,
-        "/tp_pb all|{SYMBOL} {percent} — Fixed TP at % of avg–LTP gap \n(e.g. /tp_pb all 50). 0 = disabled.",
         para,
         "/set_margin all|{SYMBOL} percent_balance {percent} {equity} — Set MARGIN_TRADE_MODE=percent_balance. Next-entry size = percent% of paper equity \n(e.g. /set_margin all percent_balance 10 1000 → 100 USDT). Paper equity compounds on natural close, not virtual SL/TP.",
         para,
@@ -942,11 +940,9 @@ class CombinationBot {
       para,
       "/close_pos — Close the active position for this bot instance (instance keeps running).",
       para,
-      "/temp_tm {value} — Set temporary trail multiplier \n(e.g. /temp_tm 100). Cleared when position closes.",
+      "/virt_tm {num} — Virtual trail with multiplier {num} (must be lower than the current one). Crossing it closes the position virtually. The trailing stop still clears the state \n(e.g. /virt_tm 5). 0 removes it. Cleared when position closes.",
       para,
       "/prevent_reopt_close [off?] — Keep the open position when reoptimization is due. The current trail multiplier stays as a temp value until the position closes. The new multiplier is used on the next position. off disables it.",
-      para,
-      "/tp_pb {percent} — Fixed TP: avg ± (gap×%) where gap = |LTP−avg| at command time \n(e.g. /tp_pb 50). 0 = disabled.",
       para,
       "Notes:",
       "",
@@ -1405,52 +1401,46 @@ class CombinationBot {
       TelegramService.queueMsg("Restart command is disabled.", String(chatId));
     });
 
-    TelegramService.appendTgCmdHandler("temp_tm", async (ctx) => {
+    TelegramService.appendTgCmdHandler("virt_tm", async (ctx) => {
       const chatId = ctx.chat?.id;
       if (chatId === undefined) return;
-      const rawText = ctx.text || "";
-      const parts = rawText.trim().split(/\s+/).filter(Boolean);
+      const parts = (ctx.text || "").trim().split(/\s+/).filter(Boolean);
+      const parseValue = (raw: string): number | null => {
+        if (raw.toLowerCase() === "off") return 0;
+        const value = Number(raw);
+        return Number.isFinite(value) && value >= 0 ? value : null;
+      };
 
       if (this.isGeneralChat(chatId)) {
-        // General channel: /temp_tm all|{SYMBOL} {value}
         const target = parts[1];
-        const valueStr = parts[2];
-        if (!target || !valueStr) {
-          TelegramService.queueMsgPriority("Usage: /temp_tm all {value} or /temp_tm {SYMBOL} {value} (e.g. /temp_tm all 20 or /temp_tm BTCUSDT 20)", this.generalChatId);
-          return;
-        }
-        const value = Number(valueStr);
-        if (!Number.isFinite(value) || value < 0) {
-          TelegramService.queueMsgPriority("Value must be a non-negative number.", this.generalChatId);
+        const value = parts[2] != null ? parseValue(parts[2]) : null;
+        if (!target || value == null) {
+          TelegramService.queueMsgPriority(
+            "Usage: /virt_tm all {num} or /virt_tm {SYMBOL} {num} (e.g. /virt_tm all 5). {num} must be lower than the current trail multiplier. 0 removes it.",
+            this.generalChatId
+          );
           return;
         }
         if (target.toLowerCase() === "all") {
-          const instancesWithPosition = this.instances.filter((i) => i.currActivePosition && !i.justManuallyClosedBy);
-          if (instancesWithPosition.length === 0) {
-            TelegramService.queueMsgPriority("No instances with live open position.", this.generalChatId);
+          const targets = value === 0
+            ? this.instances.filter((i) => i.virtualTrailMultiplier != null)
+            : this.instances.filter((i) => i.currActivePosition && !i.justManuallyClosedBy);
+          if (targets.length === 0) {
+            TelegramService.queueMsgPriority(
+              value === 0 ? "No instances have a virtual trail multiplier." : "No instances with live open position.",
+              this.generalChatId
+            );
             return;
           }
-          for (const inst of instancesWithPosition) {
-            inst.temporaryTrailMultiplier = value;
+          const lines: string[] = [];
+          for (const inst of targets) {
+            const res = await inst.applyVirtualTrailFromTelegram(value);
+            lines.push(`${res.ok ? "✅" : "❌"} ${inst.symbol}: ${res.msg.split("\n")[0]}`);
           }
-          const symbolsStr = instancesWithPosition.map((i) => i.symbol).join(", ");
-          const instanceWord = instancesWithPosition.length === 1 ? "instance" : "instances";
-          TelegramService.queueMsgPriority(
-            `Temporary trail multiplier set to ${value} for ${symbolsStr} (${instancesWithPosition.length} ${instanceWord}). Will be cleared when each position closes.`,
-            this.generalChatId
-          );
-          for (const inst of instancesWithPosition) {
-            if (inst.telegramChatId) {
-              TelegramService.queueMsg(
-                `Temporary trail multiplier set to ${value}. Will be cleared when position closes.`,
-                inst.telegramChatId
-              );
-            }
-            await inst.refreshChartAndTrailingLevels();
-          }
+          TelegramService.queueMsgPriority(lines.join("\n"), this.generalChatId);
           return;
         }
-        const inst = this.instances.find((i) => i.symbol.toUpperCase() === target.toUpperCase());
+        const inst = this.findInstanceBySymbol(target);
         if (!inst) {
           TelegramService.queueMsgPriority(
             `Unknown symbol: ${target}. Available: ${this.instances.map((i) => i.symbol).join(", ")}`,
@@ -1458,51 +1448,26 @@ class CombinationBot {
           );
           return;
         }
-        if (!inst.currActivePosition) {
-          TelegramService.queueMsgPriority(`${inst.symbol} has no open position, abort....`, this.generalChatId);
-          return;
-        }
-        inst.temporaryTrailMultiplier = value;
-        TelegramService.queueMsgPriority(
-          `Temporary trail multiplier set to ${value} for ${inst.symbol}. Will be cleared when position closes.`,
-          this.generalChatId
-        );
-        if (inst.telegramChatId) {
-          TelegramService.queueMsg(
-            `Temporary trail multiplier set to ${value}. Will be cleared when position closes.`,
-            inst.telegramChatId
-          );
-        }
-        await inst.refreshChartAndTrailingLevels();
+        const res = await inst.applyVirtualTrailFromTelegram(value);
+        TelegramService.queueMsgPriority(`${res.ok ? "✅" : "❌"} ${inst.symbol}: ${res.msg}`, this.generalChatId);
         return;
       }
 
-      // Instance channel: /temp_tm {value}
       const bot = this.getInstanceByChatId(chatId);
       if (!bot) {
         TelegramService.queueMsg("Unknown channel.", String(chatId));
         return;
       }
-      const valueStr = parts[1];
-      if (!valueStr) {
-        TelegramService.queueMsg("Usage: /temp_tm {value} (e.g. /temp_tm 100)", bot.telegramChatId);
+      const value = parts[1] != null ? parseValue(parts[1]) : null;
+      if (value == null) {
+        const cur = bot.virtualTrailMultiplier != null ? `${bot.virtualTrailMultiplier}` : "off";
+        TelegramService.queueMsg(
+          `Usage: /virt_tm {num} (e.g. /virt_tm 5). {num} must be lower than the current trail multiplier (${bot.getEffectiveTrailMultiplier()}). 0 removes it. Current: ${cur}.`,
+          bot.telegramChatId
+        );
         return;
       }
-      const value = Number(valueStr);
-      if (!Number.isFinite(value) || value < 0) {
-        TelegramService.queueMsg("Value must be a non-negative number.", bot.telegramChatId);
-        return;
-      }
-      if (!bot.currActivePosition) {
-        TelegramService.queueMsg("No open position for this symbol. abort...", bot.telegramChatId);
-        return;
-      }
-      bot.temporaryTrailMultiplier = value;
-      TelegramService.queueMsg(
-        `Temporary trail multiplier set to ${value}. Will be cleared when position closes.`,
-        bot.telegramChatId
-      );
-      await bot.refreshChartAndTrailingLevels();
+      await bot.applyVirtualTrailFromTelegram(value);
     });
 
     TelegramService.appendTgCmdHandler("prevent_reopt_close", async (ctx) => {
@@ -1567,83 +1532,6 @@ class CombinationBot {
       }
       bot.preventReoptClose = mode === "on";
       TelegramService.queueMsg(describe(bot.preventReoptClose), bot.telegramChatId);
-    });
-
-    TelegramService.appendTgCmdHandler("tp_pb", async (ctx) => {
-      const chatId = ctx.chat?.id;
-      if (chatId === undefined) return;
-      const rawText = ctx.text || "";
-      const parts = rawText.trim().split(/\s+/).filter(Boolean);
-
-      if (this.isGeneralChat(chatId)) {
-        const target = parts[1];
-        const valueStr = parts[2];
-        if (!target || !valueStr) {
-          TelegramService.queueMsgPriority(
-            "Usage: /tp_pb all {percent} or /tp_pb {SYMBOL} {percent} (e.g. /tp_pb all 50 or /tp_pb BTCUSDT 50). 0 = disabled.",
-            this.generalChatId
-          );
-          return;
-        }
-        const value = Number(valueStr);
-        if (!Number.isFinite(value) || value < 0) {
-          TelegramService.queueMsgPriority("Percent must be a non-negative number.", this.generalChatId);
-          return;
-        }
-        if (target.toLowerCase() === "all") {
-          const symbolsStr = this.instances.map((i) => i.symbol).join(", ");
-          TelegramService.queueMsgPriority(
-            value === 0
-              ? `TP_PB disabled on all instances (${symbolsStr}).`
-              : `Applying TP_PB (${value}% of avg–LTP gap) on all instances (${symbolsStr}). See each channel for result.`,
-            this.generalChatId
-          );
-          for (const inst of this.instances) {
-            await inst.applyTpPbFromTelegram(value);
-          }
-          return;
-        }
-        const inst = this.instances.find((i) => i.symbol.toUpperCase() === target.toUpperCase());
-        if (!inst) {
-          TelegramService.queueMsgPriority(
-            `Unknown symbol: ${target}. Available: ${this.instances.map((i) => i.symbol).join(", ")}`,
-            this.generalChatId
-          );
-          return;
-        }
-        TelegramService.queueMsgPriority(
-          value === 0
-            ? `TP_PB disabled for ${inst.symbol}.`
-            : `TP_PB (${value}%) requested for ${inst.symbol}. See instance channel for details.`,
-          this.generalChatId
-        );
-        await inst.applyTpPbFromTelegram(value);
-        return;
-      }
-
-      const bot = this.getInstanceByChatId(chatId);
-      if (!bot) {
-        TelegramService.queueMsg("Unknown channel.", String(chatId));
-        return;
-      }
-      const valueStr = parts[1];
-      if (!valueStr) {
-        const cur =
-          bot.tpPbPercent > 0 && bot.tpPbFixedPrice != null
-            ? `${bot.tpPbPercent}% → fixed TP ${bot.tpPbFixedPrice}`
-            : `${bot.tpPbPercent}% (0 = disabled)`;
-        TelegramService.queueMsg(
-          `Usage: /tp_pb {percent} (e.g. /tp_pb 50 for 50% of gap between avg and LTP). Current: ${cur}.`,
-          bot.telegramChatId
-        );
-        return;
-      }
-      const value = Number(valueStr);
-      if (!Number.isFinite(value) || value < 0) {
-        TelegramService.queueMsg("Value must be a non-negative number.", bot.telegramChatId);
-        return;
-      }
-      await bot.applyTpPbFromTelegram(value);
     });
 
     TelegramService.appendTgCmdHandler("set_margin", async (ctx) => {

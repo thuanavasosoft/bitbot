@@ -17,8 +17,6 @@ function justManuallyClosedViaLabel(by: JustManuallyClosedBy): string {
   switch (by) {
     case "close_pos":
       return "/close_pos";
-    case "tp_pb":
-      return "TP_PB";
     case "margin_stop_loss":
       return "margin stop loss";
     case "minority_prevention":
@@ -29,6 +27,8 @@ function justManuallyClosedViaLabel(by: JustManuallyClosedBy): string {
       return "hard take profit";
     case "trail_cut":
       return "trail cut";
+    case "virtual_trail":
+      return "virtual trail";
     case "skip_virtual_open":
       return "skip virtual open";
   }
@@ -211,9 +211,19 @@ class CombCandleWatcher {
         trailingStopBuffered = Number(trailingTargets.bufferedLevel.toFixed(this.bot.pricePrecision));
       }
 
-      let tpPbLevel: number | null = null;
-      if (this.bot.tpPbPercent > 0 && this.bot.tpPbFixedPrice != null && this.bot.currActivePosition) {
-        tpPbLevel = this.bot.tpPbFixedPrice;
+      let virtualTrailLevel: { price: number; multiplier: number } | null = null;
+      const virtualStop = this.bot.virtualTrailStop;
+      if (
+        virtualStop &&
+        this.bot.virtualTrailMultiplier != null &&
+        this.bot.currActivePosition &&
+        virtualStop.side === this.bot.currActivePosition.side &&
+        !this.bot.justManuallyClosedBy
+      ) {
+        virtualTrailLevel = {
+          price: Number(virtualStop.bufferedLevel.toFixed(this.bot.pricePrecision)),
+          multiplier: this.bot.virtualTrailMultiplier,
+        };
       }
 
       let marginStopLossLevel: number | null = null;
@@ -292,7 +302,7 @@ class CombCandleWatcher {
             this.bot.shortTrigger ?? undefined,
             trailingStopRaw ?? undefined,
             trailingStopBuffered ?? undefined,
-            tpPbLevel ?? undefined,
+            virtualTrailLevel,
             hardTakeProfitLevel != null
               ? { price: hardTakeProfitLevel, percent: this.bot.hardTakeProfitPercent ?? 0 }
               : undefined,
@@ -319,8 +329,8 @@ class CombCandleWatcher {
       const trailCutMsg = this.bot.isTrailCutEnabled()
         ? `\n${this.bot.formatTrailCutStatus()}`
         : "";
-      const tpPbMsg =
-        tpPbLevel !== null ? `\nTP_PB fixed (${this.bot.tpPbPercent}% of gap): ${tpPbLevel}` : "";
+      const virtualTrailStatus = this.bot.currActivePosition ? this.bot.formatVirtualTrailStatus() : null;
+      const virtualTrailMsg = virtualTrailStatus ? `\n${virtualTrailStatus}` : "";
       const marginSlMsg = this.bot.isMarginStopLossEnabled()
         ? `\n${this.bot.formatMarginStopLossStatus()}`
         : "";
@@ -368,7 +378,7 @@ class CombCandleWatcher {
         `StdDev: ${stdDevVal} | NormATR: ${normAtrVal}${consolidationMsg}\n` +
         `Resistance: ${quantizedResistance !== null ? quantizedResistance.toLocaleString() : "N/A"} (Trigger): ${this.bot.longTrigger !== null ? this.bot.longTrigger.toLocaleString() : "N/A"}\n` +
         `Support: ${quantizedSupport !== null ? quantizedSupport.toLocaleString() : "N/A"} (Trigger): ${this.bot.shortTrigger !== null ? this.bot.shortTrigger.toLocaleString() : "N/A"}\n` +
-        `S/R Range: ${srRangeVal}\n\n--Closing Params--${badEntryMsg}${positionDetailMsg}${liqMsg}${trailingMsg}${trailCutMsg}${tpPbMsg}${marginSlMsg}${hardTpMsg}${partialTpMsg}\n\n--Trail Settings--${paramsMsg}${optimizationAgeMsg}\n${closedIndicator}`
+        `S/R Range: ${srRangeVal}\n\n--Closing Params--${badEntryMsg}${positionDetailMsg}${liqMsg}${trailingMsg}${trailCutMsg}${virtualTrailMsg}${marginSlMsg}${hardTpMsg}${partialTpMsg}\n\n--Trail Settings--${paramsMsg}${optimizationAgeMsg}\n${closedIndicator}`
       );
       this.bot.lastSRUpdateTime = Date.now();
     } catch (err) {

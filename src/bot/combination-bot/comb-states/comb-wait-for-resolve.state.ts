@@ -14,7 +14,7 @@ function toIso(ms: number): string {
   return new Date(ms).toISOString();
 }
 
-const VIRTUAL_CLOSE_EXIT_REASONS = ["tp_pullback", "margin_stop_loss", "bad_signal", "hard_take_profit", "trail_cut"] as const satisfies readonly CombClosedExitReason[];
+const VIRTUAL_CLOSE_EXIT_REASONS = ["virtual_trail", "margin_stop_loss", "bad_signal", "hard_take_profit", "trail_cut"] as const satisfies readonly CombClosedExitReason[];
 
 function isVirtualCloseExitReason(reason: string): reason is (typeof VIRTUAL_CLOSE_EXIT_REASONS)[number] {
   return (VIRTUAL_CLOSE_EXIT_REASONS as readonly string[]).includes(reason);
@@ -38,7 +38,7 @@ class CombWaitForResolveState {
 
   constructor(private bot: CombBotInstance) {}
 
-  /** Recalculate trailing stop levels (e.g. after temp_tm change). Call before refreshChart to show updated trail stop. */
+  /** Recalculate trailing stop levels (e.g. after /virt_tm change). Call before refreshChart to show updated trail stop. */
   async refreshTrailingStopLevels(): Promise<void> {
     await this._updateTrailingStopLevels();
   }
@@ -250,28 +250,28 @@ class CombWaitForResolveState {
         }
       }
 
-      // TP_PB v2: fixed TP from avg–LTP gap at /tp_pb time; no trailing. Runs without SR.
+      // /virt_tm: LTP through the virtual trail closes the exchange position; the natural trail clears state later. Runs without SR.
       if (
         !shouldExit &&
-        this.bot.tpPbPercent > 0 &&
-        this.bot.tpPbFixedPrice != null &&
+        this.bot.virtualTrailStop &&
+        this.bot.virtualTrailStop.side === position.side &&
         !this.bot.justManuallyClosedBy &&
         !this.isManuallyClosingBy
       ) {
-        const tpBn = new BigNumber(this.bot.tpPbFixedPrice);
-        const tpPbTriggered =
-          (position.side === "long" && priceBn.lte(tpBn)) ||
-          (position.side === "short" && priceBn.gte(tpBn));
-        if (tpPbTriggered) {
+        const { bufferedLevel, rawLevel } = this.bot.virtualTrailStop;
+        const levelBn = new BigNumber(bufferedLevel);
+        const virtualTrailCrossed =
+          levelBn.gt(0) &&
+          ((position.side === "long" && priceBn.lte(levelBn)) || (position.side === "short" && priceBn.gte(levelBn)));
+        if (virtualTrailCrossed) {
           shouldExit = true;
-          this.isManuallyClosingBy = "tp_pb";
-          exitReason = "tp_pullback";
-          const tpPbEmoji = position.side === "long" ? "📉" : "📈";
+          this.isManuallyClosingBy = "virtual_trail";
+          exitReason = "virtual_trail";
           console.log(
-            `[COMB] waitForResolve TP_PB triggered (${position.side}) symbol=${this.bot.symbol} price=${price} fixedTp=${this.bot.tpPbFixedPrice}`
+            `[COMB] waitForResolve virtualTrail triggered (${position.side}) symbol=${this.bot.symbol} price=${price} mult=${this.bot.virtualTrailMultiplier} bufferedLevel=${bufferedLevel} rawLevel=${rawLevel}`
           );
           this.bot.queueMsg(
-            `${tpPbEmoji} TP_PB (fixed) triggered (${position.side})\nPrice: ${price}\nFixed TP: ${this.bot.tpPbFixedPrice}`
+            `🟠 Virtual trail (${position.side}) triggered\nPrice: ${price}\nMultiplier: ${this.bot.virtualTrailMultiplier}\nBuffered stop: ${bufferedLevel}\nRaw stop: ${rawLevel}`
           );
         }
       }
@@ -724,12 +724,29 @@ class CombWaitForResolveState {
     this.bot.trailExtremeValidAfterOpenMs = lastFolded?.openTime ?? cutoffTs;
     this.bot.trailRecentCandleStops = this._stopsForLastTwoCandles(finishedCandles, position.side);
     this._applyTrailCut(finishedCandles, position, atrValue, closesWindow);
+    this._applyVirtualTrail(position, atrValue, closesWindow);
+  }
+
+  /** /virt_tm: same trail formula with the lower multiplier. No arming, no ratchet. */
+  private _applyVirtualTrail(position: IPosition, atrValue: number, closesWindow: number[]): void {
+    const multiplier = this.bot.virtualTrailMultiplier;
+    if (multiplier == null || !(multiplier > 0)) {
+      this.bot.virtualTrailStop = undefined;
+      return;
+    }
+    const rawLevel = this._stopForMultiplier(position.side, multiplier, atrValue, closesWindow);
+    this.bot.virtualTrailStop = rawLevel == null ? undefined : {
+      side: position.side,
+      rawLevel,
+      bufferedLevel: this._bufferTrailLevel(position.side, rawLevel),
+    };
   }
 
   private _clearTrailStopTargets() {
     this.bot.trailingStopTargets = undefined;
     this.bot.trailRecentCandleStops = undefined;
     this.bot.trailExtremeValidAfterOpenMs = undefined;
+    this.bot.virtualTrailStop = undefined;
   }
 
   /**
@@ -1114,7 +1131,7 @@ Realized PnL: 🟥🟥🟥 -${(this.bot.margin + (this.bot.lastFeeEstimate || 0)
     }
   }
 
-  /** Virtual close (TP_PB, margin SL, hard TP, bad-entry consolidation): record PnL, preserve state, watchers stay running. */
+  /** Virtual close (virtual trail, margin SL, hard TP, trail cut, bad entry): record PnL, preserve state, watchers stay running. */
   private async _handleVirtualClose(exitReason: (typeof VIRTUAL_CLOSE_EXIT_REASONS)[number]): Promise<void> {
     try {
       await this.bot.virtualClosePosition(exitReason, this.lastPrice > 0 ? this.lastPrice : undefined);
