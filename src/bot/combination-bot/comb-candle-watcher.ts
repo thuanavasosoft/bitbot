@@ -42,7 +42,67 @@ function formatCombLiquidationLine(
   const liq = pos.liquidationPrice;
   const display =
     liq != null && Number.isFinite(liq) && liq > 0 ? liq.toLocaleString(undefined, { maximumFractionDigits: pricePrecision }) : "N/A";
-  return `\nLiquidation: ${display.toLocaleString()}`;
+  return `\nLiquidation: ${display}`;
+}
+
+/**
+ * Same as backtest `_entrySrRangePercent` (trailMultRunBacktest.ts):
+ * (resistance − support) / support × 100 on the raw signal levels.
+ */
+function computeSrRangePercent(support: number | null | undefined, resistance: number | null | undefined): number | null {
+  if (support == null || resistance == null) return null;
+  if (!Number.isFinite(support) || !Number.isFinite(resistance) || support <= 0) return null;
+  const width = resistance - support;
+  if (!Number.isFinite(width) || width < 0) return null;
+  const pct = (width / support) * 100;
+  return Number.isFinite(pct) ? pct : null;
+}
+
+/**
+ * Same as backtest `normAtr` (breakout-helpers.ts createBreakoutSignalTracker):
+ * mean true range over the last `atrLen` bars / mean close over the last `atrLen` bars × 100.
+ * TR uses the previous bar's close; the very first bar of the series falls back to high − low.
+ */
+function computeNormAtr(candles: ICandleInfo[], atrLen: number): number | null {
+  if (!(atrLen > 0) || candles.length < atrLen) return null;
+  let trSum = 0;
+  let closeSum = 0;
+  for (let i = candles.length - atrLen; i < candles.length; i++) {
+    const high = Number(candles[i].highPrice);
+    const low = Number(candles[i].lowPrice);
+    const tr =
+      i === 0
+        ? high - low
+        : (() => {
+            const prevClose = Number(candles[i - 1].closePrice);
+            return Math.max(high - low, Math.abs(high - prevClose), Math.abs(low - prevClose));
+          })();
+    trSum += tr;
+    closeSum += Number(candles[i].closePrice);
+  }
+  const mean = closeSum / atrLen;
+  if (mean === 0) return null;
+  const normAtr = (trSum / atrLen / mean) * 100;
+  return Number.isFinite(normAtr) ? normAtr : null;
+}
+
+/** Entry price + maintenance margin rate lines for the open position. */
+function formatCombPositionDetailLines(
+  pos: { avgPrice?: number; notional?: number; maintenanceMargin?: number } | undefined,
+  pricePrecision: number,
+  fallbackMmr: number | undefined
+): string {
+  if (!pos) return "";
+  const entry =
+    pos.avgPrice != null && pos.avgPrice > 0
+      ? pos.avgPrice.toLocaleString(undefined, { maximumFractionDigits: pricePrecision })
+      : "N/A";
+  const notional = Math.abs(pos.notional ?? 0);
+  const mm = pos.maintenanceMargin ?? 0;
+  const mmr = notional > 0 && mm > 0 ? mm / notional : fallbackMmr != null && fallbackMmr > 0 ? fallbackMmr : null;
+  const mmrDisplay = mmr != null ? `${(mmr * 100).toFixed(2)}%` : "N/A";
+  const mmDisplay = mm > 0 ? ` (MM ${mm.toFixed(2)} USDT)` : "";
+  return `\nEntry: ${entry}\nMMR: ${mmrDisplay}${mmDisplay}`;
 }
 
 /** Telegram suffix line when the instance is in “closed but trailing context preserved” mode. */
@@ -271,7 +331,6 @@ class CombCandleWatcher {
         ? `\n${this.bot.formatPartialTakeProfitStatus()}`
         : "";
       const paramsMsg =
-        `\nTrailing ATR Length: ${this.bot.trailingAtrLength}` +
         `\nCurrent trailing multiplier: ${effectiveMult}${this.bot.temporaryTrailMultiplier != null ? " (temp)" : ""}`;
       const optimizationAgeMsg = formatCombOptimizationAgeMessage(this.bot, now.getTime());
       const closedIndicator = formatCombJustManuallyClosedIndicator(this.bot.justManuallyClosedBy, this.bot.lastNetPnl);
@@ -292,14 +351,24 @@ class CombCandleWatcher {
       const currPnl = !!this.bot.currActivePosition ? calc_UnrealizedPnl(this.bot.currActivePosition, currLtpPrice) : 0;
       const pnlIndicator = currPnl >= 0 ? "🟩" : "🟥";
       const liqMsg = formatCombLiquidationLine(this.bot.currActivePosition, this.bot.pricePrecision);
+      const positionDetailMsg = formatCombPositionDetailLines(
+        this.bot.currActivePosition,
+        this.bot.pricePrecision,
+        this.bot.symbolInfo?.maintenanceMarginRate
+      );
+      const normAtr = computeNormAtr(currCandles, signalParams.atr_len || 14);
+      const normAtrVal = normAtr != null ? `${normAtr.toFixed(3)}%` : "N/A";
+      const srRangePct = computeSrRangePercent(rawSupport, rawResistance);
+      const srRangeVal = srRangePct != null ? `${srRangePct.toFixed(3)}%` : "N/A";
 
       this.bot.queueMsg(
         `ℹ️ Curr LTP Price: ${currLtpPrice.toLocaleString(undefined, { maximumFractionDigits: this.bot.pricePrecision })} ${!!this.bot.currActivePosition ? `(${pnlIndicator} ${currPnl.toFixed(2)} USDT)` : ""}\n` +
         `Now (UTC): ${moment(now).utc().format("YYYY-MM-DD HH:mm")}\n` +
         `ROC High: ${rocHighVal} | ROC Low: ${rocLowVal}\n` +
-        `StdDev: ${stdDevVal}${consolidationMsg}\n` +
+        `StdDev: ${stdDevVal} | NormATR: ${normAtrVal}${consolidationMsg}\n` +
         `Resistance: ${quantizedResistance !== null ? quantizedResistance.toLocaleString() : "N/A"} (Trigger): ${this.bot.longTrigger !== null ? this.bot.longTrigger.toLocaleString() : "N/A"}\n` +
-        `Support: ${quantizedSupport !== null ? quantizedSupport.toLocaleString() : "N/A"} (Trigger): ${this.bot.shortTrigger !== null ? this.bot.shortTrigger.toLocaleString() : "N/A"}\n\n--Closing Params--${badEntryMsg}${liqMsg}${trailingMsg}${trailCutMsg}${tpPbMsg}${marginSlMsg}${hardTpMsg}${partialTpMsg}\n\n--Trail Settings--${paramsMsg}${optimizationAgeMsg}\n${closedIndicator}`
+        `Support: ${quantizedSupport !== null ? quantizedSupport.toLocaleString() : "N/A"} (Trigger): ${this.bot.shortTrigger !== null ? this.bot.shortTrigger.toLocaleString() : "N/A"}\n` +
+        `S/R Range: ${srRangeVal}\n\n--Closing Params--${badEntryMsg}${positionDetailMsg}${liqMsg}${trailingMsg}${trailCutMsg}${tpPbMsg}${marginSlMsg}${hardTpMsg}${partialTpMsg}\n\n--Trail Settings--${paramsMsg}${optimizationAgeMsg}\n${closedIndicator}`
       );
       this.bot.lastSRUpdateTime = Date.now();
     } catch (err) {
