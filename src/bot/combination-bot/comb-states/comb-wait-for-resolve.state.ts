@@ -34,6 +34,8 @@ class CombWaitForResolveState {
   private isExited = false;
   private exitPriceMutex = new AsyncMutex();
   private isManuallyClosingBy: JustManuallyClosedBy | undefined;
+  /** Set while a blue-line close (LTP or candle check) is running, so the two paths never both fire. */
+  private isTrailStopClosing = false;
   private static readonly LIQUIDATION_CHECK_INTERVAL_MS = 5_000;
 
   constructor(private bot: CombBotInstance) {}
@@ -45,43 +47,83 @@ class CombWaitForResolveState {
 
   /**
    * Once per closed minute: candle -2 and candle -1 against the stop that was active while each formed.
-   * Not called from the LTP listener.
+   * The LTP listener also checks the current blue line live (_closeIfLtpTrailBreached).
    * A virtual close (trail cut included) must not skip this. The blue line is what clears that preserved state.
    */
   async closeIfRecentCandleTrailBreached(): Promise<void> {
     if (this.isExited) return;
-    if (!this.bot.currActivePosition || this.bot.isClosingPosition) return;
+    if (!this.bot.currActivePosition || this.bot.isClosingPosition || this.isTrailStopClosing) return;
 
     await this._updateTrailingStopLevels();
     const position = this.bot.currActivePosition;
-    if (this.isExited || !position || this.bot.isClosingPosition) return;
+    if (this.isExited || !position || this.bot.isClosingPosition || this.isTrailStopClosing) return;
 
     const wickBreach = this._breachedRecentCandleStop(position.side);
     if (!wickBreach) return;
 
     const extremeLabel = position.side === "long" ? "low" : "high";
-    console.log(
-      `[COMB] waitForResolve trailingStopTriggered symbol=${this.bot.symbol} side=${position.side} candle=${toIso(wickBreach.candleOpenMs)} candleExtreme=${wickBreach.extreme} bufferedLevel=${wickBreach.bufferedLevel} rawLevel=${wickBreach.rawLevel} alreadyClosedBy=${this.bot.justManuallyClosedBy ?? "none"}`
-    );
-    this.bot.queueMsg(
-      `🟣 Trailing stop (${position.side}) triggered\nCandle: ${toIso(wickBreach.candleOpenMs)}\nCandle ${extremeLabel}: ${wickBreach.extreme}\nBuffered stop: ${wickBreach.bufferedLevel}\nRaw stop: ${wickBreach.rawLevel}`
-    );
+    await this._closeOnTrailStopBreach(position, {
+      triggerTimestamp: wickBreach.candleOpenMs,
+      bufferedLevel: wickBreach.bufferedLevel,
+      log: `source=candle candle=${toIso(wickBreach.candleOpenMs)} candleExtreme=${wickBreach.extreme} bufferedLevel=${wickBreach.bufferedLevel} rawLevel=${wickBreach.rawLevel}`,
+      msg: `🟣 Trailing stop (${position.side}) triggered\nCandle: ${toIso(wickBreach.candleOpenMs)}\nCandle ${extremeLabel}: ${wickBreach.extreme}\nBuffered stop: ${wickBreach.bufferedLevel}\nRaw stop: ${wickBreach.rawLevel}`,
+    });
+  }
 
-    // Exchange position is already flat. Clear the preserved state only.
-    if (this.bot.justManuallyClosedBy) {
-      await this.bot.finalizeClosedPosition(position, {
-        activePosition: position,
-        triggerTimestamp: wickBreach.candleOpenMs,
-        fillTimestamp: Date.now(),
-        triggerPrice: wickBreach.bufferedLevel,
-        shouldTrackSlippage: false,
-        exitReason: "atr_trailing",
-      });
-      return;
+  /**
+   * Blue line, live: LTP at or through the current buffered trail stop.
+   * Runs alongside the per-minute candle check, and also after a virtual close (clears the preserved state).
+   */
+  private async _closeIfLtpTrailBreached(position: IPosition, price: number): Promise<boolean> {
+    if (this.isTrailStopClosing || this.bot.isClosingPosition || this.bot.isFinalizingPosition) return false;
+    const target = this.bot.trailingStopTargets;
+    if (!target || target.side !== position.side) return false;
+    const level = new BigNumber(target.bufferedLevel);
+    if (!level.gt(0)) return false;
+    const priceBn = new BigNumber(price);
+    const breached = position.side === "long" ? priceBn.lte(level) : priceBn.gte(level);
+    if (!breached) return false;
+
+    await this._closeOnTrailStopBreach(position, {
+      triggerTimestamp: Date.now(),
+      bufferedLevel: target.bufferedLevel,
+      log: `source=ltp price=${price} bufferedLevel=${target.bufferedLevel} rawLevel=${target.rawLevel}`,
+      msg: `🟣 Trailing stop (${position.side}) triggered (LTP)\nPrice: ${price}\nBuffered stop: ${target.bufferedLevel}\nRaw stop: ${target.rawLevel}`,
+    });
+    return true;
+  }
+
+  /** Shared by the LTP and candle checks. Closes on the exchange, or only clears state if a virtual close already went out. */
+  private async _closeOnTrailStopBreach(
+    position: IPosition,
+    info: { triggerTimestamp: number; bufferedLevel: number; log: string; msg: string },
+  ): Promise<void> {
+    if (this.isTrailStopClosing) return;
+    this.isTrailStopClosing = true;
+    try {
+      console.log(
+        `[COMB] waitForResolve trailingStopTriggered symbol=${this.bot.symbol} side=${position.side} ${info.log} alreadyClosedBy=${this.bot.justManuallyClosedBy ?? "none"}`
+      );
+      this.bot.queueMsg(info.msg);
+
+      // Exchange position is already flat. Clear the preserved state only.
+      if (this.bot.justManuallyClosedBy) {
+        await this.bot.finalizeClosedPosition(position, {
+          activePosition: position,
+          triggerTimestamp: info.triggerTimestamp,
+          fillTimestamp: Date.now(),
+          triggerPrice: info.bufferedLevel,
+          shouldTrackSlippage: false,
+          exitReason: "atr_trailing",
+        });
+        return;
+      }
+
+      this._clearPriceListener();
+      await this._closeCurrPosition("atr_trailing");
+    } finally {
+      this.isTrailStopClosing = false;
     }
-
-    this._clearPriceListener();
-    await this._closeCurrPosition("atr_trailing");
   }
 
   async onEnter() {
@@ -196,6 +238,9 @@ class CombWaitForResolveState {
           await this._runLiquidationCheck()
         }
       }
+
+      // Blue line first: a live breach is the natural exit and wins over every virtual close.
+      if (await this._closeIfLtpTrailBreached(position, price)) return;
 
       let shouldExit = false;
       let exitReason = "";
@@ -1147,6 +1192,7 @@ Realized PnL: 🟥🟥🟥 -${(this.bot.margin + (this.bot.lastFeeEstimate || 0)
     console.log(`[COMB] CombWaitForResolveState onExit symbol=${this.bot.symbol}`);
     this._stopAllWatchers();
     this.isManuallyClosingBy = undefined;
+    this.isTrailStopClosing = false;
     this.bot.isClosingPosition = false;
     this.isExited = true;
   }
