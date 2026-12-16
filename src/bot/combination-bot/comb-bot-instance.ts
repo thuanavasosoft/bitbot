@@ -163,6 +163,10 @@ class CombBotInstance {
   updateIntervalMinutes: number;
   trailingAtrLength: number;
   trailingHighestLookback: number;
+  /** 1m bars needed before a window so the signal (N) and the trailing ATR are both warm. Matches the dashboard's computeWarmupBars. */
+  get warmupBars(): number {
+    return Math.max(this.nSignal + 1, this.trailingAtrLength + 1);
+  }
   trailBoundStepSize: number;
   currCandles: ICandleInfo[] = [];
   trailMultiplierBounds: { min: number; max: number };
@@ -400,8 +404,8 @@ class CombBotInstance {
     }
     this.triggerBufferPercentage = config.TRIGGER_BUFFER_PERCENTAGE;
     this.nSignal = config.N_SIGNAL_AND_ATR_LENGTH;
-    this.trailingAtrLength = config.N_SIGNAL_AND_ATR_LENGTH;
-    this.trailingHighestLookback = config.N_SIGNAL_AND_ATR_LENGTH;
+    this.trailingAtrLength = config.TRAILING_ATR_LENGTH ?? config.N_SIGNAL_AND_ATR_LENGTH;
+    this.trailingHighestLookback = this.trailingAtrLength;
     this.optimizationWindowMinutes = config.OPTIMIZATION_WINDOW_MINUTES;
     this.updateIntervalMinutes = config.UPDATE_INTERVAL_MINUTES;
     const loopStartMs = config.OPTIMIZATION_LOOP_START_TIME

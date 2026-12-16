@@ -150,6 +150,11 @@ export interface CombInstanceConfig {
   MARGIN_PERCENT_OF_BALANCE?: number;
   TRIGGER_BUFFER_PERCENTAGE: number;
   N_SIGNAL_AND_ATR_LENGTH: number;
+  /**
+   * Optional. Trailing ATR length and highest/lowest-close lookback, in 1m bars.
+   * Omit to use N_SIGNAL_AND_ATR_LENGTH (the old behaviour). Matches the dashboard's `trailingAtrLength`.
+   */
+  TRAILING_ATR_LENGTH?: number;
   UPDATE_INTERVAL_MINUTES: number;
   /**
    * ISO-8601 origin for the reoptimization grid (e.g. 2026-01-01T00:00:00.000Z).

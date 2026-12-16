@@ -271,6 +271,18 @@ function loadCombConfigForBot(botIndex: number): CombInstanceConfig {
     marginPercentRaw !== undefined && Number.isFinite(marginPercentRaw) && marginPercentRaw > 0
       ? Math.min(marginPercentRaw, 100)
       : undefined;
+  const trailingAtrLengthRaw = envStrRequired(prefix + "TRAILING_ATR_LENGTH");
+  let trailingAtrLength: number | undefined;
+  if (trailingAtrLengthRaw !== undefined) {
+    const parsed = Number(trailingAtrLengthRaw);
+    if (!Number.isInteger(parsed) || parsed <= 0) {
+      const message = `[COMB] Combination-bot stopped: COMB_BOT_${botIndex}_TRAILING_ATR_LENGTH must be a positive integer.`;
+      console.error(message);
+      TelegramService.queueMsg(message, process.env.TELEGRAM_CHAT_ID);
+      process.exit(1);
+    }
+    trailingAtrLength = parsed;
+  }
   const optimizationLoopStartTimeRaw = envStrRequired(prefix + "OPTIMIZATION_LOOP_START_TIME");
   let optimizationLoopStartTime: string | undefined;
   if (optimizationLoopStartTimeRaw) {
@@ -306,6 +318,7 @@ function loadCombConfigForBot(botIndex: number): CombInstanceConfig {
     STARTING_BALANCE: startingBalance,
     MARGIN_PERCENT_OF_BALANCE: marginPercentOfBalance,
     OPTIMIZATION_LOOP_START_TIME: optimizationLoopStartTime,
+    TRAILING_ATR_LENGTH: trailingAtrLength,
     ...readTrailCutConfig(prefix),
   } as CombInstanceConfig;
 }

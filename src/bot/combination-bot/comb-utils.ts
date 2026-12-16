@@ -134,7 +134,7 @@ class CombUtils {
     this.bot.lastOptimizationAtMs = endFetchCandles.getTime();
     snapCombLastOptimizationToSchedule(this.bot, endFetchCandles.getTime());
     const optimizationWindowStartDate = new Date(
-      endFetchCandles.getTime() - (this.bot.optimizationWindowMinutes + this.bot.nSignal) * 60 * 1000
+      endFetchCandles.getTime() - (this.bot.optimizationWindowMinutes + this.bot.warmupBars) * 60 * 1000
     );
 
     await this.bot.combCandles.ensurePopulated();

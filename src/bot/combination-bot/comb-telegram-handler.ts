@@ -70,7 +70,8 @@ ${this.bot.formatTrailCutStatus()}
 Buffer: ${this.bot.triggerBufferPercentage}%
 
 === PARAMS ===
-N Signal: ${this.bot.trailingAtrLength}
+N Signal: ${this.bot.nSignal}
+Trailing ATR length: ${this.bot.trailingAtrLength}
 Optimization window: ${this.bot.optimizationWindowMinutes} min
 Update interval: ${this.bot.updateIntervalMinutes} min
 Trail multiplier bounds: ${this.bot.trailMultiplierBounds.min} - ${this.bot.trailMultiplierBounds.max} | Step size: ${this.bot.trailBoundStepSize}
