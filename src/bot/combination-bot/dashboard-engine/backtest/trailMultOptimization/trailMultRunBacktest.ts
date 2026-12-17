@@ -4,6 +4,7 @@ import bn from "bignumber.js";
 
 import { type SignalResult, createBreakoutSignalTracker, createConsolidationAfterBreakoutTracker } from "../breakout-helpers.js";
 import { positionSortinoFromPnlHistory } from "../sortino.js";
+import { virtualConsistencyFromPnlHistory } from "../consistency.js";
 import type { BacktestRunSummary, Candle, SignalParams } from "../types.js";
 import type { ObjectiveMarketSeries } from "./objectiveMarketSeries.js";
 import { createTickQuantizer, roundDecimalPlaces } from "../priceRounding.js";
@@ -2367,6 +2368,7 @@ function runBacktestWithTrace(
     apyPercent,
     sortinoRatio,
     virtualSortinoRatio,
+    virtualConsistency: virtualConsistencyFromPnlHistory(pnlHistory),
     runStartedAt: runStartedAt.toISOString(),
     runFinishedAt: runFinishedAt.toISOString(),
     runDurationMs,

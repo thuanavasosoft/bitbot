@@ -8,7 +8,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 SRC="${DASHBOARD_BACKTEST_DIR:-$ROOT/../backtest-dashboard/apps/backend/src/backtest}"
 DST="$ROOT/src/bot/combination-bot/dashboard-engine/backtest"
 FILES=(
-  breakout-helpers.ts types.ts priceRounding.ts sortino.ts badEntryFilters.ts warmup.ts
+  breakout-helpers.ts types.ts priceRounding.ts sortino.ts consistency.ts badEntryFilters.ts warmup.ts
   trailMultOptimization/trailMultRunBacktest.ts
   trailMultOptimization/objectiveMarketSeries.ts
   trailMultOptimization/fillSlippage.ts
