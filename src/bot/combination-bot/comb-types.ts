@@ -23,8 +23,13 @@ export type CombBadEntryFilter = {
   longHighMinThreshold?: number;
   shortLowThreshold?: number;
   shortLowMinThreshold?: number;
+  /** true: ROC matches only inside min ≤ ROC < max. Omit/false: ROC below min OR above max. */
+  rocBetween?: boolean;
   minSRPct?: number;
   maxSRPct?: number;
+  /** Entry stdDev band (% of mean close, last atr_len closes): matches min ≤ stdDev < max. */
+  stdDevMinPercent?: number;
+  stdDevMaxPercent?: number;
   minUnrealizedPnlPercent?: number;
   requireConsolidation?: boolean;
   mfePullbackPercent?: number;
@@ -186,6 +191,11 @@ export interface CombInstanceConfig {
   PARTIAL_TP_REPEAT_CYCLE?: boolean;
   /** Entry filters. ROC thresholds are fractions (0.006 = 0.6%). */
   BAD_ENTRY_FILTERS?: CombBadEntryFilter[];
+  /**
+   * true: keep an open position when reoptimization is due (same as /prevent_reopt_close on).
+   * Dashboard equivalent: "Close position due to reoptimization" unchecked. Omit/false: close it.
+   */
+  PREVENT_REOPT_CLOSE?: boolean;
   /**
    * Trail cut. Undefined = disabled.
    * Needs a cut percent in (0, 100) and at least one filter.

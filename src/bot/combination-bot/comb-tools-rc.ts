@@ -93,6 +93,9 @@ export function buildToolsRcRunRequest(
       ...(filter.shortLowMinThreshold != null ? { shortLowMinThreshold: filter.shortLowMinThreshold } : {}),
       ...(filter.minSRPct != null ? { minPercent: filter.minSRPct } : {}),
       ...(filter.maxSRPct != null ? { maxPercent: filter.maxSRPct } : {}),
+      ...(filter.rocBetween === true ? { rocBetween: true } : {}),
+      ...(filter.stdDevMinPercent != null ? { stdDevMinPercent: filter.stdDevMinPercent } : {}),
+      ...(filter.stdDevMaxPercent != null ? { stdDevMaxPercent: filter.stdDevMaxPercent } : {}),
       ...(filter.minUnrealizedPnlPercent != null
         ? { minUnrealizedPnlPercent: filter.minUnrealizedPnlPercent }
         : {}),

@@ -16,17 +16,39 @@ export const BadEntryFilterSchema = z
     longHighMinThreshold: z.number().nonnegative().optional(),
     shortLowThreshold: z.number().optional(),
     shortLowMinThreshold: z.number().nonnegative().optional(),
+    /**
+     * ROC match mode. Omit/false: match when ROC is too weak (below the min) OR too strong (above the max).
+     * true: match only when ROC is inside the band, min ≤ ROC < max (each bound optional).
+     */
+    rocBetween: z.boolean().optional(),
     minPercent: z.number().nonnegative().optional(),
     maxPercent: z.number().nonnegative().optional(),
+    /**
+     * Entry-bar stdDev band: std deviation of the last 14 closes, in percent of their mean.
+     * Matches min ≤ stdDev < max (either bound optional). A missing value never matches.
+     */
+    stdDevMinPercent: z.number().nonnegative().optional(),
+    stdDevMaxPercent: z.number().nonnegative().optional(),
     action: BadEntryFilterActionSchema,
     minUnrealizedPnlPercent: z.number().finite().optional(),
     requireConsolidation: z.boolean().optional(),
     mfePullbackPercent: MfePullbackPercentSchema,
   })
   .refine(
-    (filter) => filterHasRocThresholds(filter) || filterHasSrRangeThresholds(filter),
-    { message: "Set at least one ROC or SR range threshold." },
+    (filter) =>
+      filterHasRocThresholds(filter) ||
+      filterHasSrRangeThresholds(filter) ||
+      filterHasStdDevThresholds(filter),
+    { message: "Set at least one ROC, SR range or stdDev threshold." },
   )
+  .refine(
+    (filter) =>
+      filter.stdDevMinPercent == null ||
+      filter.stdDevMaxPercent == null ||
+      filter.stdDevMinPercent < filter.stdDevMaxPercent,
+    { message: "stdDev min must be below stdDev max." },
+  )
+
   .refine(
     (filter) =>
       filter.longHighMinThreshold == null ||
@@ -62,17 +84,33 @@ export function filterHasRocThresholds(filter: {
   );
 }
 
-/** True when this side's ROC is too weak (below min) or too strong (above max). */
+/**
+ * Default: true when this side's ROC is too weak (below min) or too strong (above max).
+ * With `rocBetween`: true only when min ≤ ROC < max. Short ROC is read as -rocLow (a stronger
+ * drop is a larger value), so the same positive bounds apply to both sides.
+ */
 export function rocFilterMatches(
   filter: {
     longHighThreshold?: number;
     longHighMinThreshold?: number;
     shortLowThreshold?: number;
     shortLowMinThreshold?: number;
+    rocBetween?: boolean;
   },
   signal: { roc?: { rocHigh?: number | null; rocLow?: number | null } | null },
   side: "long" | "short",
 ): boolean {
+  if (filter.rocBetween === true) {
+    const value = side === "long" ? signal.roc?.rocHigh ?? 0 : -(signal.roc?.rocLow ?? 0);
+    const rawMin = side === "long" ? filter.longHighMinThreshold : filter.shortLowMinThreshold;
+    const rawMax = side === "long" ? filter.longHighThreshold : filter.shortLowThreshold;
+    const min = rawMin != null && Number.isFinite(rawMin) ? Math.abs(rawMin) : null;
+    const max = rawMax != null && Number.isFinite(rawMax) && rawMax !== 0 ? Math.abs(rawMax) : null;
+    if (min == null && max == null) return false;
+    if (min != null && value < min) return false;
+    if (max != null && value >= max) return false;
+    return true;
+  }
   if (side === "long") {
     const high = signal.roc?.rocHigh ?? 0;
     const max = filter.longHighThreshold;
@@ -89,6 +127,27 @@ export function rocFilterMatches(
   return false;
 }
 
+type StdDevBandFields = {
+  stdDevMinPercent?: number;
+  stdDevMaxPercent?: number;
+};
+
+const isNum = (v: number | undefined | null): v is number => v != null && Number.isFinite(v);
+
+export function filterHasStdDevThresholds(filter: StdDevBandFields): boolean {
+  return isNum(filter.stdDevMinPercent) || isNum(filter.stdDevMaxPercent);
+}
+
+/** True when the entry bar's stdDev is inside [stdDevMinPercent, stdDevMaxPercent). A missing stdDev never matches. */
+export function stdDevFilterMatches(filter: StdDevBandFields, signal: { stdDev?: number | null }): boolean {
+  if (!filterHasStdDevThresholds(filter)) return false;
+  const value = signal.stdDev;
+  if (value == null || !Number.isFinite(value)) return false;
+  if (isNum(filter.stdDevMinPercent) && value < filter.stdDevMinPercent) return false;
+  if (isNum(filter.stdDevMaxPercent) && value >= filter.stdDevMaxPercent) return false;
+  return true;
+}
+
 export function filterHasSrRangeThresholds(filter: {
   minPercent?: number;
   maxPercent?: number;
@@ -100,7 +159,7 @@ export function filterHasSrRangeThresholds(filter: {
 }
 
 /** Trade-list / pnlHistory tags (legacy + skip hints). */
-export type BadEntryFilterReason = "roc_long" | "roc_short" | "sr_range" | "skip_virtual_open";
+export type BadEntryFilterReason = "roc_long" | "roc_short" | "sr_range" | "std_dev" | "skip_virtual_open";
 
 export type LegacyBadEntryFlatFields = {
   badEntryLongROCHighThreshold?: number | null;

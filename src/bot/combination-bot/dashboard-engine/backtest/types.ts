@@ -110,7 +110,7 @@ export type PnlHistoryPoint = {
   /** Set only when a virtual trigger closes the virtual book before the natural exit. */
   virtualExitReason?: "stop_loss" | "take_profit" | "bad_signal" | "trail_cut" | "liquidation";
   /** Entry filters that flagged a bad-signal virtual close (ROC, SR range, …). */
-  badEntryFilterReasons?: ("roc_long" | "roc_short" | "sr_range" | "skip_virtual_open")[];
+  badEntryFilterReasons?: ("roc_long" | "roc_short" | "sr_range" | "std_dev" | "skip_virtual_open")[];
   tradePnL: number;
   /** USD margin used to size this trade at entry. */
   margin?: number;

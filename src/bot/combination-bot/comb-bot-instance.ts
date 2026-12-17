@@ -420,6 +420,7 @@ class CombBotInstance {
       badEntryFilters: config.BAD_ENTRY_FILTERS,
     });
     this.syncBadEntryLegacyFields();
+    this.preventReoptClose = config.PREVENT_REOPT_CLOSE === true;
     this.trailCutPercent = config.TRAIL_CUT_PERCENT;
     this.trailCutMode = config.TRAIL_CUT_MODE ?? "extreme";
     this.trailCutStallMinutes = config.TRAIL_CUT_STALL_MINUTES;
@@ -750,6 +751,17 @@ class CombBotInstance {
     const lines = this.badEntryFilters.map((filter, i) => {
       const action = filter.action === "skip_virtual_open" ? "skip open" : "virtual close";
       const bits: string[] = [`#${i + 1} ${action}`];
+      const pct = (v: number) => (Math.abs(v) * 100).toFixed(4);
+      if (filter.rocBetween === true) {
+        const longMin = filter.longHighMinThreshold, longMax = filter.longHighThreshold;
+        const shortMin = filter.shortLowMinThreshold, shortMax = filter.shortLowThreshold;
+        if (longMin != null || longMax != null) {
+          bits.push(`long ROC${longMin != null ? ` ≥ ${pct(longMin)}%` : ""}${longMin != null && longMax ? " and" : ""}${longMax ? ` < ${pct(longMax)}%` : ""}`);
+        }
+        if (shortMin != null || shortMax != null) {
+          bits.push(`short ROC${shortMin != null ? ` ≤ -${pct(shortMin)}%` : ""}${shortMin != null && shortMax ? " and" : ""}${shortMax ? ` > -${pct(shortMax)}%` : ""}`);
+        }
+      } else {
       if (filter.longHighMinThreshold != null && filter.longHighMinThreshold > 0) {
         bits.push(`long ROC < ${(filter.longHighMinThreshold * 100).toFixed(4)}%`);
       }
@@ -762,8 +774,11 @@ class CombBotInstance {
       if (filter.shortLowThreshold != null && filter.shortLowThreshold !== 0) {
         bits.push(`short ROC < -${(Math.abs(filter.shortLowThreshold) * 100).toFixed(4)}%`);
       }
+      }
       if (filter.minSRPct != null) bits.push(`SR < ${filter.minSRPct}%`);
       if (filter.maxSRPct != null) bits.push(`SR > ${filter.maxSRPct}%`);
+      if (filter.stdDevMinPercent != null) bits.push(`stdDev ≥ ${filter.stdDevMinPercent}%`);
+      if (filter.stdDevMaxPercent != null) bits.push(`stdDev < ${filter.stdDevMaxPercent}%`);
       if (filter.action === "virtual_close") {
         if (filter.minUnrealizedPnlPercent != null) {
           bits.push(`min close uPnL > ${formatEnUsNumber(filter.minUnrealizedPnlPercent, 4)}%`);

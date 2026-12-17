@@ -25,8 +25,27 @@ export function filterHasSrRangeThresholds(filter: CombBadEntryFilter): boolean 
   );
 }
 
+export function filterHasStdDevThresholds(filter: CombBadEntryFilter): boolean {
+  return (
+    (filter.stdDevMinPercent != null && Number.isFinite(filter.stdDevMinPercent)) ||
+    (filter.stdDevMaxPercent != null && Number.isFinite(filter.stdDevMaxPercent))
+  );
+}
+
 export function filterHasThresholds(filter: CombBadEntryFilter): boolean {
-  return filterHasRocThresholds(filter) || filterHasSrRangeThresholds(filter);
+  return filterHasRocThresholds(filter) || filterHasSrRangeThresholds(filter) || filterHasStdDevThresholds(filter);
+}
+
+/** Same as the dashboard engine: true when min ≤ entry stdDev < max. A missing stdDev never matches. */
+export function stdDevFilterMatches(filter: CombBadEntryFilter, signal: CombSignalResult): boolean {
+  if (!filterHasStdDevThresholds(filter)) return false;
+  const value = signal.stdDev;
+  if (value == null || !Number.isFinite(value)) return false;
+  const min = filter.stdDevMinPercent;
+  const max = filter.stdDevMaxPercent;
+  if (min != null && Number.isFinite(min) && value < min) return false;
+  if (max != null && Number.isFinite(max) && value >= max) return false;
+  return true;
 }
 
 export function entrySrRangePercent(signal: CombSignalResult | null | undefined): number | null {
@@ -45,6 +64,18 @@ export function rocFilterMatches(
   signal: CombSignalResult,
   side: "long" | "short",
 ): boolean {
+  if (filter.rocBetween === true) {
+    // Band mode, same as the dashboard engine. Short ROC is read as -rocLow so the same positive bounds apply.
+    const value = side === "long" ? signal.roc?.rocHigh ?? 0 : -(signal.roc?.rocLow ?? 0);
+    const rawMin = side === "long" ? filter.longHighMinThreshold : filter.shortLowMinThreshold;
+    const rawMax = side === "long" ? filter.longHighThreshold : filter.shortLowThreshold;
+    const min = rawMin != null && Number.isFinite(rawMin) ? Math.abs(rawMin) : null;
+    const max = rawMax != null && Number.isFinite(rawMax) && rawMax !== 0 ? Math.abs(rawMax) : null;
+    if (min == null && max == null) return false;
+    if (min != null && value < min) return false;
+    if (max != null && value >= max) return false;
+    return true;
+  }
   if (side === "long") {
     const high = signal.roc?.rocHigh ?? 0;
     const max = filter.longHighThreshold;
@@ -82,9 +113,11 @@ export function badEntryFilterMatches(
   if (!signal) return false;
   const hasRoc = filterHasRocThresholds(filter);
   const hasSr = filterHasSrRangeThresholds(filter);
-  if (!hasRoc && !hasSr) return false;
+  const hasStd = filterHasStdDevThresholds(filter);
+  if (!hasRoc && !hasSr && !hasStd) return false;
   if (hasRoc && !rocFilterMatches(filter, signal, side)) return false;
   if (hasSr && !srFilterMatches(filter, signal)) return false;
+  if (hasStd && !stdDevFilterMatches(filter, signal)) return false;
   return true;
 }
 
@@ -196,6 +229,13 @@ export function parseCombBadEntryFiltersJson(raw: string | undefined): CombBadEn
             : undefined;
       if (minSR != null) filter.minSRPct = minSR;
       if (maxSR != null) filter.maxSRPct = maxSR;
+      if (rec.rocBetween === true) filter.rocBetween = true;
+      if (typeof rec.stdDevMinPercent === "number" && Number.isFinite(rec.stdDevMinPercent)) {
+        filter.stdDevMinPercent = rec.stdDevMinPercent;
+      }
+      if (typeof rec.stdDevMaxPercent === "number" && Number.isFinite(rec.stdDevMaxPercent)) {
+        filter.stdDevMaxPercent = rec.stdDevMaxPercent;
+      }
       if (typeof rec.minUnrealizedPnlPercent === "number" && Number.isFinite(rec.minUnrealizedPnlPercent)) {
         filter.minUnrealizedPnlPercent = rec.minUnrealizedPnlPercent;
       }

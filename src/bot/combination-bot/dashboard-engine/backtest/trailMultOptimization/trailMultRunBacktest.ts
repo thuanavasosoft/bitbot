@@ -17,6 +17,8 @@ import {
   type BadEntryFilterReason,
   badEntryMfePullbackFraction,
   filterHasRocThresholds,
+  filterHasStdDevThresholds,
+  stdDevFilterMatches,
   filterHasSrRangeThresholds,
   resolveBadEntryFilters,
   rocFilterMatches,
@@ -146,15 +148,12 @@ export type TailMultRunBacktestArgs = {
   /** Skip per-minute position signal storage. Fills are unchanged. */
   omitPositionTrackers?: boolean;
   /**
-   * Scheduled reoptimization time. With `reoptDelayProfitThreshold`, a position whose
-   * open PnL is above the threshold during the due window has this reoptimization removed
-   * and is kept until it closes.
+   * Scheduled reoptimization time. With `keepPositionOnReopt`, a position still open at this time
+   * is kept until it closes, and the reoptimization waits for it.
    */
   reoptDueMs?: number;
-  /** Open PnL as % of margin. Above this in the due window, that reoptimization is removed. */
-  reoptDelayProfitThreshold?: number;
-  /** Minutes before `reoptDueMs` used to check the threshold. Omit to check only at due. */
-  reoptDueMinutes?: number;
+  /** Keep an open position at `reoptDueMs` instead of closing it (exit "end"). */
+  keepPositionOnReopt?: boolean;
   /** Last tradable instant. Candles at or after this time are not stepped. */
   tradeUntilMs?: number;
   /** Search grid: natural PnL only; skip trackers, consolidation, and virtual extras. */
@@ -910,9 +909,11 @@ function createReferenceBreakoutExitTrailingAtrEngine(
     if (!signal) return false;
     const hasRoc = filterHasRocThresholds(filter);
     const hasSr = filterHasSrRangeThresholds(filter);
-    if (!hasRoc && !hasSr) return false;
+    const hasStd = filterHasStdDevThresholds(filter);
+    if (!hasRoc && !hasSr && !hasStd) return false;
     if (hasRoc && !rocFilterMatches(filter, signal, side)) return false;
     if (hasSr && !_srFilterMatches(filter, signal)) return false;
+    if (hasStd && !stdDevFilterMatches(filter, signal)) return false;
     return true;
   }
 
@@ -940,6 +941,7 @@ function createReferenceBreakoutExitTrailingAtrEngine(
       if (filterHasSrRangeThresholds(f) && _srFilterMatches(f, signal)) {
         reasons.push("sr_range");
       }
+      if (stdDevFilterMatches(f, signal)) reasons.push("std_dev");
       if (f.action === "skip_virtual_open") reasons.push("skip_virtual_open");
     }
     return [...new Set(reasons)];
@@ -2212,20 +2214,11 @@ function runBacktestWithTrace(
   const runStartedAt = new Date();
   const engine = createReferenceBreakoutExitTrailingAtrEngine(candles, cfg);
   const reoptDueMs = args.reoptDueMs;
-  const reoptDelayProfitThreshold = args.reoptDelayProfitThreshold;
-  const reoptDueMinutes = args.reoptDueMinutes;
-  const deferEnabled =
-    Number.isFinite(reoptDueMs) && Number.isFinite(reoptDelayProfitThreshold);
-  const dueWindowMs =
-    Number.isFinite(reoptDueMinutes) && (reoptDueMinutes as number) > 0
-      ? (reoptDueMinutes as number) * 60_000
-      : 0;
-  const checkFromMs = deferEnabled ? (reoptDueMs as number) - dueWindowMs : 0;
+  const deferEnabled = Number.isFinite(reoptDueMs) && args.keepPositionOnReopt === true;
   const requestedEndMs = Date.parse(requestedEndTime);
   const tradeUntilMs = Number.isFinite(args.tradeUntilMs) ? (args.tradeUntilMs as number) : requestedEndMs;
 
   let reoptDeferred = false;
-  let thresholdMetWhileOpen = false;
   let nextCursorMs = Number.isFinite(requestedEndMs) ? requestedEndMs : tradeUntilMs;
   let endCandle = args.endCandle ?? candles[candles.length - 1];
 
@@ -2243,22 +2236,8 @@ function runBacktestWithTrace(
       engine.step(candle, i);
       lastStepped = candle;
       const barEndMs = candle.openTime + 60_000;
-      if (!reoptDeferred && dueWindowMs > 0 && barEndMs >= checkFromMs && barEndMs < (reoptDueMs as number)) {
-        if (!engine.hasOpenPosition()) {
-          thresholdMetWhileOpen = false;
-        } else {
-          const unrealized = engine.getOpenUnrealizedPnlPercent(Number(candle.close));
-          if (unrealized != null && unrealized > (reoptDelayProfitThreshold as number)) {
-            thresholdMetWhileOpen = true;
-          }
-        }
-      }
       if (!reoptDeferred && barEndMs >= (reoptDueMs as number)) {
-        const unrealized = engine.getOpenUnrealizedPnlPercent(Number(candle.close));
-        const metNow = unrealized != null && unrealized > (reoptDelayProfitThreshold as number);
-        const metInDueWindow =
-          dueWindowMs > 0 ? engine.hasOpenPosition() && (thresholdMetWhileOpen || metNow) : metNow;
-        if (metInDueWindow) {
+        if (engine.hasOpenPosition()) {
           reoptDeferred = true;
         } else {
           engine.closeAtEnd(candle);
