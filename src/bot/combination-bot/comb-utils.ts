@@ -388,7 +388,11 @@ Optimization duration: ${(finishedOptimizationDate.getTime() - startOptimization
         : null;
 
     if (_isLiquidated) {
-      grossPnl = new BigNumber(-this.bot.margin); // liquidated position is always negative margin
+      // A liquidated position loses its whole margin; after a scale-in that is the combined margin.
+      const liquidatedMargin = this.bot.scaleInDone
+        ? this.bot.currPositionTradeMargin ?? position?.initialMargin ?? this.bot.margin
+        : this.bot.margin;
+      grossPnl = new BigNumber(-liquidatedMargin);
       closeFees = openFees ?? new BigNumber(0);
       grossSource = "liquidation";
     } else if (fillBasedGross != null) {

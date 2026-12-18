@@ -249,7 +249,7 @@ class CombWaitForResolveState {
       if (
         !shouldExit &&
         this.bot.currStopLossPrice != null &&
-        this.bot.isMarginStopLossEnabled() &&
+        this.bot.hasActiveStopLoss() &&
         !this.bot.justManuallyClosedBy &&
         !this.isManuallyClosingBy
       ) {
@@ -946,7 +946,7 @@ class CombWaitForResolveState {
     const minMfe = this.bot.trailCutMinMfePercent;
     if (minMfe != null) {
       const best = this.bot.trailCutBestPrice;
-      const mfe = best == null ? null : this._pnlPercentOfMargin(side, position.avgPrice, best);
+      const mfe = best == null ? null : this._pnlPercentOfMargin(side, this.bot.positionEntryPrice(position), best);
       if (mfe == null || mfe < minMfe) return false;
     }
 
@@ -985,7 +985,7 @@ class CombWaitForResolveState {
   /** Stop that locks trailCutPercent of the profit at the best price. */
   private _extremeLockStop(position: IPosition): number | null {
     const best = this.bot.trailCutBestPrice;
-    const entry = position.avgPrice;
+    const entry = this.bot.positionEntryPrice(position);
     const percent = this.bot.trailCutPercent ?? 0;
     if (best == null || !(entry > 0) || !(percent > 0)) return null;
     const favorable = position.side === "long" ? best - entry : entry - best;

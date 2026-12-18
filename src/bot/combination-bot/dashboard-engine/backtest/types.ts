@@ -131,6 +131,19 @@ export type PnlHistoryPoint = {
   partialClosePnl?: number;
   /** Percent of the position size closed at `partialCloseFillPrice`. */
   partialCloseAmountPercent?: number;
+  /** Fill and time of the re-add of the partial slice (SR+ROC cycle), when it happened. */
+  partialReaddFillPrice?: number;
+  partialReaddTimestampMs?: number;
+  /** Virtual scale-in (pyramiding) fill, time and added margin. */
+  scaleInFillPrice?: number;
+  scaleInTimestampMs?: number;
+  scaleInMargin?: number;
+  /** Maintenance margin rate of the combined notional, from the leverage brackets. */
+  scaleInMaintMarginRatio?: number;
+  /** Liquidation price of the combined position (average entry, combined margin). */
+  scaleInLiquidationPrice?: number;
+  /** SL moved to just in front of the combined liquidation (only when the original SL was beyond it). */
+  scaleInStopLossPrice?: number;
   possibleHighestProfit?: number | null;
   highestPossibleLoss?: number | null;
   bestCandleCloseProfit?: number | null;

@@ -108,6 +108,14 @@ export type TailMultRunBacktestArgs = {
   partialTpReaddRomPercent?: number;
   /** When false, one scale-out and at most one scale-in. Omit/true repeats. */
   partialTpRepeatCycle?: boolean;
+  /**
+   * Virtual-only scale-in (pyramiding): once per position, when the bar-close uPnL from the original
+   * entry is above this (% of margin), add `scaleInMarginPercent`% of the entry margin at that close
+   * (slipped by the buffer). SL, TP, filters and trail cut keep reading the original entry.
+   */
+  scaleInMinUnrealizedPnlPercent?: number;
+  /** Size of the scale-in, % of the entry margin (100 = same margin again). */
+  scaleInMarginPercent?: number;
   /** Pass `false`/omit to disable gross ROM% milestone path; `true` enables comma-separated band path on each trade. */
   isWithProfitMilestonePath?: boolean;
   badEntryFilters?: BadEntryFilter[];
@@ -221,6 +229,14 @@ type RefPnlPoint = {
   partialClosePnl?: number;
   /** Percent of the position size closed at `partialCloseFillPrice`. */
   partialCloseAmountPercent?: number;
+  partialReaddFillPrice?: number;
+  partialReaddTimestampMs?: number;
+  scaleInFillPrice?: number;
+  scaleInTimestampMs?: number;
+  scaleInMargin?: number;
+  scaleInMaintMarginRatio?: number;
+  scaleInLiquidationPrice?: number;
+  scaleInStopLossPrice?: number;
   profitMilestonePath?: string;
   posCandleTrackers?: PosCandleTracker[];
 };
@@ -273,6 +289,10 @@ type RefStrategyConfig = {
   partialTpReaddRomPercent: number;
   /** False = one scale-out / scale-in per position. */
   partialTpRepeatCycle: boolean;
+  /** 0 disables scale-in. */
+  scaleInMinUnrealizedPnlPercent: number;
+  /** 0 disables scale-in. */
+  scaleInMarginPercent: number;
   profitMilestonePathEnabled: boolean;
   badEntryFilters: BadEntryFilter[];
   badEntryLongROCHighThreshold?: number;
@@ -350,6 +370,8 @@ function createReferenceBreakoutExitTrailingAtrEngine(
     partialTpRocThreshold,
     partialTpReaddRomPercent,
     partialTpRepeatCycle,
+    scaleInMinUnrealizedPnlPercent,
+    scaleInMarginPercent,
     pricePrecision,
     profitMilestonePathEnabled,
     badEntryFilters,
@@ -382,6 +404,12 @@ function createReferenceBreakoutExitTrailingAtrEngine(
     Number.isFinite(partialTpReaddRomPercent) &&
     partialTpReaddRomPercent > 0;
 
+  const scaleInActive =
+    Number.isFinite(scaleInMinUnrealizedPnlPercent) &&
+    scaleInMinUnrealizedPnlPercent > 0 &&
+    Number.isFinite(scaleInMarginPercent) &&
+    scaleInMarginPercent > 0;
+
   const minTrailConfirmBars = Math.max(1, trailConfirmBars);
 
   // Minimum candles needed for signal calculation (reference semantics)
@@ -406,6 +434,8 @@ function createReferenceBreakoutExitTrailingAtrEngine(
   let numberOfTrades = 0;
   let current_position: RefPosition = null;
   let curr_stopLossPrice: number | null = null;
+  /** SL set at entry, before any scale-in guard moved it. */
+  let originalStopLossPrice: number | null = null;
   let curr_takeProfitPrice: number | null = null;
   let currentTotalPnl = 0;
   let currentTotalVirtualPnl = 0;
@@ -478,6 +508,17 @@ function createReferenceBreakoutExitTrailingAtrEngine(
     partialCycleClosedNotional = 0;
     partialCycleDidPartial = false;
   };
+  /** Virtual scale-in of the open position (one per position). Natural size is unchanged. */
+  let scaleIn: {
+    fillPrice: number;
+    timestampMs: number;
+    margin: number;
+    /** Maintenance margin rate of the combined notional (leverage brackets). */
+    maintMarginRatio: number;
+    liquidationPrice: number;
+    /** Set when the SL was pulled in front of the combined liquidation. */
+    stopLossPrice?: number;
+  } | null = null;
   /** Virtual slice locked by partial take profit. Natural size is unchanged. */
   let partialClose: {
     fillPrice: number;
@@ -486,6 +527,9 @@ function createReferenceBreakoutExitTrailingAtrEngine(
     pnl: number;
     fee: number;
     amountPercent: number;
+    /** Fill and time of the re-add of the closed slice, when it happened. */
+    readdFillPrice?: number;
+    readdTimestampMs?: number;
   } | null = null;
   let virtualTrailStop: number | null = null;
   let virtualTrailBreachCount = 0;
@@ -1044,7 +1088,7 @@ function createReferenceBreakoutExitTrailingAtrEngine(
 
   /** Books a virtual liquidation when the virtual book's own liq is hit before the natural exit. */
   const _lockVirtualLiquidation = (candle: Candle, time: Date): void => {
-    if (!virtualMarginIndependent || !current_position) return;
+    if ((!virtualMarginIndependent && !scaleIn) || !current_position) return;
     if (current_position.bufferedVirtualExitPrice != null) return;
     if (!(virtualBaseAmt > 0) || virtualLiquidationPrice == null) return;
     const hit = current_position.side === "long"
@@ -1102,6 +1146,7 @@ function createReferenceBreakoutExitTrailingAtrEngine(
     numberOfTrades++;
     _resetTrailingState();
     partialClose = null;
+    scaleIn = null;
     _resetPartialCycleState();
     breakoutLevel = currentPrice;
 
@@ -1190,6 +1235,7 @@ function createReferenceBreakoutExitTrailingAtrEngine(
     } else {
       curr_stopLossPrice = null;
     }
+    originalStopLossPrice = curr_stopLossPrice;
     if (takeProfitPct > 0) {
       const takeProfitPctFrac = takeProfitPct / 100
       curr_takeProfitPrice = side === "long" ?
@@ -1248,15 +1294,20 @@ function createReferenceBreakoutExitTrailingAtrEngine(
         virtualExitValue = virtual.exitValue;
       } else if (current_position.virtualOpenSkipped) {
         virtualPnl = 0;
-      } else if (!!current_position.bufferedVirtualExitPrice || partialClose) {
+      } else if (!!current_position.bufferedVirtualExitPrice || partialClose || scaleIn) {
         const fill = current_position.bufferedVirtualExitPrice ?? naturalExitFill;
         virtualExitValue = new bn(virtualBaseAmt).times(fill);
         const virtualEntryValue = new bn(virtualPositionMargin).times(leverage);
         virtualPnl =
           (current_position.side === "long" ? virtualExitValue.minus(virtualEntryValue) : virtualEntryValue.minus(virtualExitValue)).toNumber();
       }
+      // A scaled-in position liquidated on the exchange loses its whole combined margin.
+      if (scaleIn && current_position.virtualExitReason === "liquidation") {
+        virtualPnl = -virtualPositionMargin;
+        virtualExitValue = undefined;
+      }
       currentTotalVirtualPnl = new bn(currentTotalVirtualPnl).plus(virtualPnl ?? naturalPnl).toNumber();
-      const virtualExitFee = virtualMarginIndependent || partialClose
+      const virtualExitFee = virtualMarginIndependent || partialClose || scaleIn
         ? (virtualExitValue ? virtualExitValue.times(feeRate).toNumber() : 0)
         : new bn(virtualExitValue ?? naturalExitValue).times(feeRate).toNumber();
       _applyVirtualFee(virtualExitFee);
@@ -1264,7 +1315,7 @@ function createReferenceBreakoutExitTrailingAtrEngine(
       const tradeFeeTotal = lastEntryFee + naturalExitFee;
       const virtualTradeFeeTotal = current_position.virtualOpenSkipped
         ? 0
-        : (virtualMarginIndependent ? lastVirtualEntryFee : lastEntryFee) + virtualExitFee;
+        : (virtualMarginIndependent || scaleIn ? lastVirtualEntryFee : lastEntryFee) + virtualExitFee;
       const possibleHighestProfit = _getPossibleHighestProfit();
       const bestCandleCloseProfit = _getBestCandleCloseProfit();
       const worstAdversePrice =
@@ -1324,13 +1375,18 @@ function createReferenceBreakoutExitTrailingAtrEngine(
               partialCloseTimestampMs: partialClose.timestampMs,
               partialClosePnl: partialClose.pnl,
               partialCloseAmountPercent: partialClose.amountPercent,
+              ...(partialClose.readdFillPrice != null ? { partialReaddFillPrice: partialClose.readdFillPrice, partialReaddTimestampMs: partialClose.readdTimestampMs } : {}),
             }
+          : {}),
+        ...(scaleIn
+          ? { scaleInFillPrice: scaleIn.fillPrice, scaleInTimestampMs: scaleIn.timestampMs, scaleInMargin: scaleIn.margin, scaleInMaintMarginRatio: scaleIn.maintMarginRatio, scaleInLiquidationPrice: scaleIn.liquidationPrice, ...(scaleIn.stopLossPrice != null ? { scaleInStopLossPrice: scaleIn.stopLossPrice } : {}) }
           : {}),
         posCandleTrackers: posCandleTrackers,
       });
     }
 
     partialClose = null;
+    scaleIn = null;
     current_position = null
     baseAmt = 0;
     virtualBaseAmt = 0;
@@ -1398,10 +1454,15 @@ function createReferenceBreakoutExitTrailingAtrEngine(
           const virtualEntryValue = new bn(virtualPositionMargin).times(leverage);
           virtualPnl =
             (current_position.side === "long" ? virtualExitValue.minus(virtualEntryValue) : virtualEntryValue.minus(virtualExitValue)).toNumber();
-        } else if (partialClose) {
+        } else if (partialClose || scaleIn) {
           virtualPnl = -virtualPositionMargin;
         }
 
+        // A scaled-in position liquidated on the exchange loses its whole combined margin.
+        if (scaleIn && current_position.virtualExitReason === "liquidation") {
+          virtualPnl = -virtualPositionMargin;
+          virtualExitValue = undefined;
+        }
         currentTotalVirtualPnl = new bn(currentTotalVirtualPnl).plus(
           virtualPnl ?? liquidationPnl,
         ).toNumber();
@@ -1414,7 +1475,7 @@ function createReferenceBreakoutExitTrailingAtrEngine(
         const liquidationTradeFeeTotal = lastEntryFee;
         const virtualTradeFeeTotal = current_position.virtualOpenSkipped
           ? 0
-          : (virtualMarginIndependent ? lastVirtualEntryFee : lastEntryFee) + virtualExitFee;
+          : (virtualMarginIndependent || scaleIn ? lastVirtualEntryFee : lastEntryFee) + virtualExitFee;
 
         const possibleHighestProfit = _getPossibleHighestProfit();
         const bestCandleCloseProfit = _getBestCandleCloseProfit();
@@ -1465,13 +1526,18 @@ function createReferenceBreakoutExitTrailingAtrEngine(
                 partialCloseTimestampMs: partialClose.timestampMs,
                 partialClosePnl: partialClose.pnl,
                 partialCloseAmountPercent: partialClose.amountPercent,
+              ...(partialClose.readdFillPrice != null ? { partialReaddFillPrice: partialClose.readdFillPrice, partialReaddTimestampMs: partialClose.readdTimestampMs } : {}),
               }
+            : {}),
+          ...(scaleIn
+            ? { scaleInFillPrice: scaleIn.fillPrice, scaleInTimestampMs: scaleIn.timestampMs, scaleInMargin: scaleIn.margin, scaleInMaintMarginRatio: scaleIn.maintMarginRatio, scaleInLiquidationPrice: scaleIn.liquidationPrice, ...(scaleIn.stopLossPrice != null ? { scaleInStopLossPrice: scaleIn.stopLossPrice } : {}) }
             : {}),
           posCandleTrackers: posCandleTrackers,
         });
       }
 
       partialClose = null;
+      scaleIn = null;
       current_position = null;
       baseAmt = 0;
       virtualBaseAmt = 0;
@@ -1659,20 +1725,47 @@ function createReferenceBreakoutExitTrailingAtrEngine(
     }
   };
 
-  const _refreshVirtualLiquidation = (side: Side, entryPrice: number): void => {
-    if (!virtualMarginIndependent || !(virtualBaseAmt > 0) || !(virtualPositionMargin > 0)) return;
+  /**
+   * After the virtual size changes (partial scale-out / re-add), recompute the liquidation from the
+   * book's cost basis: average entry = margin × leverage / base. Runs for the independent virtual
+   * book and for a scaled-in position, whose SL guard then follows the new liquidation.
+   */
+  const _refreshVirtualLiquidation = (side: Side): void => {
+    if (!virtualMarginIndependent && !scaleIn) return;
+    if (!(virtualBaseAmt > 0) || !(virtualPositionMargin > 0)) return;
     const virtualNotional = new bn(virtualPositionMargin).times(leverage).toNumber();
     const virtualRate = _rateForNotional(virtualNotional);
     if (virtualRate == null) return;
+    const avgEntry = new bn(virtualNotional).div(virtualBaseAmt).toNumber();
     virtualLiquidationPrice = _liquidationPriceFor(
       side,
-      entryPrice,
+      avgEntry,
       virtualPositionMargin,
       virtualBaseAmt,
       virtualRate,
       virtualNotional,
     );
     virtualEntryMaintMarginRatio = virtualRate;
+    if (scaleIn) {
+      scaleIn.maintMarginRatio = virtualRate;
+      scaleIn.liquidationPrice = virtualLiquidationPrice;
+      _guardStopLossInFrontOfLiquidation(side, virtualLiquidationPrice);
+    }
+  };
+
+  /**
+   * A scaled-in position's liquidation can sit in front of the entry SL; live, the exchange would
+   * liquidate (whole margin) before the SL fills. The SL is then the closer of the entry SL and a
+   * level `triggerBufferPercentage` in front of the liquidation; it goes back to the entry SL when
+   * the liquidation moves away again (e.g. after a scale-out).
+   */
+  const _guardStopLossInFrontOfLiquidation = (side: Side, liq: number): void => {
+    if (!scaleIn) return;
+    const guard = side === "long" ? liq * (1 + fillBufferFrac) : liq * (1 - fillBufferFrac);
+    const guardIsCloser =
+      originalStopLossPrice == null || (side === "long" ? originalStopLossPrice < guard : originalStopLossPrice > guard);
+    curr_stopLossPrice = guardIsCloser ? guard : originalStopLossPrice;
+    if (guardIsCloser) scaleIn.stopLossPrice = guard;
   };
 
   const _applyVirtualPartialFill = (
@@ -1705,7 +1798,7 @@ function createReferenceBreakoutExitTrailingAtrEngine(
         current_position.virtualExitReason = "take_profit";
       }
     } else {
-      _refreshVirtualLiquidation(side, entryPrice);
+      _refreshVirtualLiquidation(side);
     }
 
     partialClose = {
@@ -1716,6 +1809,58 @@ function createReferenceBreakoutExitTrailingAtrEngine(
       amountPercent: partialUpnlTpAmountPercent,
     };
     return closedNotional;
+  };
+
+  /**
+   * Virtual-only scale-in: once per position, when the bar-close uPnL from the original entry
+   * is above `scaleInMinUnrealizedPnlPercent`, add `scaleInMarginPercent`% of the entry margin at
+   * the close slipped by the buffer. The virtual book then carries its own size, margin and
+   * liquidation price (combined position); SL, TP, filters and trail cut keep the original entry.
+   */
+  const _checkScaleIn = (candle: Candle, currentTime: Date): void => {
+    if (objectiveOnly || !scaleInActive || !current_position || scaleIn) return;
+    if (current_position.virtualOpenSkipped || current_position.bufferedVirtualExitPrice != null) return;
+    if (!(virtualBaseAmt > 0) || !(virtualMarginAtEntry > 0)) return;
+    const side = current_position.side;
+    const closePx = Number(candle.close);
+    if (!Number.isFinite(closePx) || !(closePx > 0)) return;
+    const romNow = _pnlPercentOfMargin(side, current_position.entryPrice, _slipFill(side, closePx, "exit"));
+    if (romNow == null || !(romNow > scaleInMinUnrealizedPnlPercent)) return;
+
+    const fill = _slipFill(side, closePx, "entry");
+    const addMargin = new bn(virtualMarginAtEntry).times(scaleInMarginPercent).div(100).toNumber();
+    const addNotional = new bn(addMargin).times(leverage).toNumber();
+    const addBase = new bn(addNotional).div(fill).toNumber();
+    if (!(addBase > 0)) return;
+    const newBase = new bn(virtualBaseAmt).plus(addBase).toNumber();
+    const newMargin = new bn(virtualPositionMargin).plus(addMargin).toNumber();
+    const totalNotional = new bn(newMargin).times(leverage).toNumber();
+    // The combined notional gets its own maintenance rate. If no leverage bracket allows it at this
+    // leverage, the exchange would refuse the add: skip it.
+    const rate = _rateForNotional(totalNotional);
+    if (rate == null) return;
+    const avgEntry = new bn(totalNotional).div(newBase).toNumber();
+    const liq = _liquidationPriceFor(side, avgEntry, newMargin, newBase, rate, totalNotional);
+
+    const addFee = new bn(addNotional).times(feeRate).toNumber();
+    virtualBaseAmt = newBase;
+    virtualPositionMargin = newMargin;
+    lastVirtualEntryFee = new bn(lastVirtualEntryFee).plus(addFee).toNumber();
+    _applyVirtualFee(addFee);
+    virtualLiquidationPrice = liq;
+    virtualEntryMaintMarginRatio = rate;
+
+    // The add pulls the liquidation toward the entry, often in front of the SL. Live, the exchange
+    // would liquidate (whole margin lost) before the SL fills, so the SL moves to just in front of
+    // the combined liquidation, by the fill buffer.
+    scaleIn = {
+      fillPrice: fill,
+      timestampMs: currentTime.getTime(),
+      margin: addMargin,
+      maintMarginRatio: rate,
+      liquidationPrice: liq,
+    };
+    _guardStopLossInFrontOfLiquidation(side, liq);
   };
 
   const _srRocSlipFill = (side: Side, closePx: number, isExit: boolean): number =>
@@ -1757,7 +1902,11 @@ function createReferenceBreakoutExitTrailingAtrEngine(
       virtualPositionMargin = new bn(virtualPositionMargin).plus(addMargin).toNumber();
       lastVirtualEntryFee = new bn(lastVirtualEntryFee).plus(addFee).toNumber();
       _applyVirtualFee(addFee);
-      _refreshVirtualLiquidation(side, entryPrice);
+      _refreshVirtualLiquidation(side);
+      if (partialClose) {
+        partialClose.readdFillPrice = fill;
+        partialClose.readdTimestampMs = currentTime.getTime();
+      }
       partialReaddArmed = false;
       partialCycleClosedNotional = 0;
       return;
@@ -1882,6 +2031,7 @@ function createReferenceBreakoutExitTrailingAtrEngine(
       }
 
       if (current_position) _checkSrRocPartialCycle(candle, currentTime);
+      if (current_position) _checkScaleIn(candle, currentTime);
 
       if (!closedByAtrThisBar && trailingStop !== null && current_position) {
         const bufferPct = (triggerBufferPercentage ?? 0.1) / 100 || 0;
@@ -2039,6 +2189,8 @@ function runBacktestWithTrace(
     partialTpRocThreshold: partialTpRocThresholdArg,
     partialTpReaddRomPercent: partialTpReaddRomPercentArg,
     partialTpRepeatCycle: partialTpRepeatCycleArg,
+    scaleInMinUnrealizedPnlPercent: scaleInMinUnrealizedPnlPercentArg,
+    scaleInMarginPercent: scaleInMarginPercentArg,
     isWithProfitMilestonePath,
     badEntryFilters: badEntryFiltersArg,
     badEntryLongROCHighThreshold,
@@ -2147,6 +2299,9 @@ function runBacktestWithTrace(
     partialTpRocThreshold: partialTpRocThresholdNorm,
     partialTpReaddRomPercent: partialTpReaddRomNorm,
     partialTpRepeatCycle: partialTpRepeatCycleNorm,
+    scaleInMinUnrealizedPnlPercent:
+      Number.isFinite(scaleInMinUnrealizedPnlPercentArg as number) ? (scaleInMinUnrealizedPnlPercentArg as number) : 0,
+    scaleInMarginPercent: Number.isFinite(scaleInMarginPercentArg as number) ? (scaleInMarginPercentArg as number) : 0,
     profitMilestonePathEnabled: isWithProfitMilestonePath || false,
     badEntryFilters: resolveBadEntryFilters({
       badEntryFilters: badEntryFiltersArg,
@@ -2289,7 +2444,11 @@ function runBacktestWithTrace(
           partialCloseTimestampMs: p.partialCloseTimestampMs,
           partialClosePnl: p.partialClosePnl,
           partialCloseAmountPercent: p.partialCloseAmountPercent,
+          ...(p.partialReaddFillPrice != null ? { partialReaddFillPrice: p.partialReaddFillPrice, partialReaddTimestampMs: p.partialReaddTimestampMs } : {}),
         }
+      : {}),
+    ...(p.scaleInFillPrice != null
+      ? { scaleInFillPrice: p.scaleInFillPrice, scaleInTimestampMs: p.scaleInTimestampMs, scaleInMargin: p.scaleInMargin, scaleInMaintMarginRatio: p.scaleInMaintMarginRatio, scaleInLiquidationPrice: p.scaleInLiquidationPrice, ...(p.scaleInStopLossPrice != null ? { scaleInStopLossPrice: p.scaleInStopLossPrice } : {}) }
       : {}),
     tradePnL: p.tradePnL,
     margin: p.margin,

@@ -227,7 +227,7 @@ class CombCandleWatcher {
       }
 
       let marginStopLossLevel: number | null = null;
-      if (this.bot.currStopLossPrice != null && this.bot.isMarginStopLossEnabled() && this.bot.currActivePosition) {
+      if (this.bot.currStopLossPrice != null && this.bot.hasActiveStopLoss() && this.bot.currActivePosition) {
         marginStopLossLevel = this.bot.currStopLossPrice;
       }
 
@@ -256,11 +256,12 @@ class CombCandleWatcher {
         minUnrealizedPct != null &&
         this.bot.isTrailCutEnabled() &&
         openPos &&
-        openPos.avgPrice > 0 &&
+        this.bot.positionEntryPrice(openPos) > 0 &&
         this.bot.leverage > 0
       ) {
         const move = minUnrealizedPct / 100 / this.bot.leverage;
-        const raw = openPos.side === "long" ? openPos.avgPrice * (1 + move) : openPos.avgPrice * (1 - move);
+        const entry = this.bot.positionEntryPrice(openPos);
+        const raw = openPos.side === "long" ? entry * (1 + move) : entry * (1 - move);
         const price = new BigNumber(raw)
           .decimalPlaces(this.bot.pricePrecision, openPos.side === "long" ? BigNumber.ROUND_UP : BigNumber.ROUND_DOWN)
           .toNumber();
@@ -340,6 +341,9 @@ class CombCandleWatcher {
       const partialTpMsg = this.bot.isPartialTakeProfitEnabled()
         ? `\n${this.bot.formatPartialTakeProfitStatus()}`
         : "";
+      const scaleInMsg = this.bot.isScaleInEnabled()
+        ? `\n${this.bot.formatScaleInStatus()}`
+        : "";
       const paramsMsg =
         `\nCurrent trailing multiplier: ${effectiveMult}${this.bot.temporaryTrailMultiplier != null ? " (temp)" : ""}`;
       const optimizationAgeMsg = formatCombOptimizationAgeMessage(this.bot, now.getTime());
@@ -378,7 +382,7 @@ class CombCandleWatcher {
         `StdDev: ${stdDevVal} | NormATR: ${normAtrVal}${consolidationMsg}\n` +
         `Resistance: ${quantizedResistance !== null ? quantizedResistance.toLocaleString() : "N/A"} (Trigger): ${this.bot.longTrigger !== null ? this.bot.longTrigger.toLocaleString() : "N/A"}\n` +
         `Support: ${quantizedSupport !== null ? quantizedSupport.toLocaleString() : "N/A"} (Trigger): ${this.bot.shortTrigger !== null ? this.bot.shortTrigger.toLocaleString() : "N/A"}\n` +
-        `S/R Range: ${srRangeVal}\n\n--Closing Params--${badEntryMsg}${positionDetailMsg}${liqMsg}${trailingMsg}${trailCutMsg}${virtualTrailMsg}${marginSlMsg}${hardTpMsg}${partialTpMsg}\n\n--Trail Settings--${paramsMsg}${optimizationAgeMsg}\n${closedIndicator}`
+        `S/R Range: ${srRangeVal}\n\n--Closing Params--${badEntryMsg}${positionDetailMsg}${liqMsg}${trailingMsg}${trailCutMsg}${virtualTrailMsg}${marginSlMsg}${hardTpMsg}${partialTpMsg}${scaleInMsg}\n\n--Trail Settings--${paramsMsg}${optimizationAgeMsg}\n${closedIndicator}`
       );
       this.bot.lastSRUpdateTime = Date.now();
     } catch (err) {
@@ -406,6 +410,7 @@ class CombCandleWatcher {
             closedCandleOpenMs,
           );
           await this.bot.checkSrRocPartialCycleOnCandleClose(closedCandleOpenMs, signalForPartial);
+          await this.bot.checkScaleInOnCandleClose(closedCandleOpenMs);
           await this.bot.closeAtrTrailIfNeededOnCandleClose();
 
           const nowMs = Date.now();

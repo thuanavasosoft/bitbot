@@ -189,6 +189,13 @@ export interface CombInstanceConfig {
   PARTIAL_TP_READD_ROM_PERCENT?: number;
   /** When false, one scale-out and at most one scale-in. Omit/true repeats. */
   PARTIAL_TP_REPEAT_CYCLE?: boolean;
+  /**
+   * Scale-in (pyramiding), once per position. Both must be set. On a closed 1m bar, when ROM % of margin
+   * from the original entry is above SCALE_IN_MIN_UNREALIZED_PNL_PERCENT, add SCALE_IN_MARGIN_PERCENT % of
+   * the entry margin. The SL moves in front of the combined liquidation when that is closer than the entry SL.
+   */
+  SCALE_IN_MIN_UNREALIZED_PNL_PERCENT?: number;
+  SCALE_IN_MARGIN_PERCENT?: number;
   /** Entry filters. ROC thresholds are fractions (0.006 = 0.6%). */
   BAD_ENTRY_FILTERS?: CombBadEntryFilter[];
   /**

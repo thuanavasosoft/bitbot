@@ -342,20 +342,23 @@ Updated: ${new Date(order.updateTs).toISOString()}`;
   }
 
   /**
-   * Restore `quoteNotional` of the same side. Does not broadcast OPEN_POSITION.
+   * Add `quoteNotional` of the same side: partial TP re-add, or scale-in. Does not broadcast OPEN_POSITION.
    * Copy traders already skip the matching partial close.
    */
-  async partialReadd(quoteNotional: number): Promise<{ fillPrice: number; addedQty: number; position: IPosition }> {
+  async partialReadd(
+    quoteNotional: number,
+    kind: "partial readd" | "scale-in" = "partial readd",
+  ): Promise<{ fillPrice: number; addedQty: number; position: IPosition }> {
     const livePosition = await withRetries(
       () => ExchangeService.getPosition(this.bot.symbol),
-      { label: "[COMB] getPosition (partial readd)", retries: 5, minDelayMs: 5000, isTransientError, onRetry: (o) => console.warn(`${o.label} retrying:`, o.error) }
+      { label: `[COMB] getPosition (${kind})`, retries: 5, minDelayMs: 5000, isTransientError, onRetry: (o) => console.warn(`${o.label} retrying:`, o.error) }
     );
-    if (!livePosition) throw new Error("[COMB] No active position to re-add into");
+    if (!livePosition) throw new Error(`[COMB] No active position for ${kind}`);
     if (!(quoteNotional > 0)) throw new Error("[COMB] Re-add notional must be positive");
     const sanitizedQuoteAmt = this.sanitizeQuoteAmount(quoteNotional);
     const rawMarkPrice = await withRetries(
       () => ExchangeService.getMarkPrice(this.bot.symbol),
-      { label: "[COMB] getMarkPrice (partial readd)", retries: 5, minDelayMs: 5000, isTransientError, onRetry: (o) => console.warn(`${o.label} retrying:`, o.error) }
+      { label: `[COMB] getMarkPrice (${kind})`, retries: 5, minDelayMs: 5000, isTransientError, onRetry: (o) => console.warn(`${o.label} retrying:`, o.error) }
     );
     const markPrice = this.formatPrice(rawMarkPrice) ?? rawMarkPrice;
     const baseAmt = this.calcBaseQtyFromQuote(sanitizedQuoteAmt, markPrice);
@@ -366,33 +369,33 @@ Updated: ${new Date(order.updateTs).toISOString()}`;
     const clientOrderId = await ExchangeService.generateClientOrderId();
     const orderHandle = this.bot.orderWatcher?.preRegister(clientOrderId);
     try {
-      console.log(`[COMB] Partial re-add ${orderSide.toUpperCase()} market order (quote: ${sanitizedQuoteAmt}, base: ${baseAmt}) symbol=${this.bot.symbol}`);
+      console.log(`[COMB] ${kind} ${orderSide.toUpperCase()} market order (quote: ${sanitizedQuoteAmt}, base: ${baseAmt}) symbol=${this.bot.symbol}`);
       const orderResp = await withRetries(
         async () => {
           try {
             return await ExchangeService.placeOrder({ symbol: livePosition.symbol, orderType: "market", orderSide, baseAmt, clientOrderId });
           } catch (err) {
-            const existing = await withRetries(() => ExchangeService.getOrderDetail(livePosition.symbol, clientOrderId), { label: "[COMB] getOrderDetail existing (partial readd)", retries: 5, minDelayMs: 5000, isTransientError, onRetry: ({ attempt, delayMs, error, label }) => { console.warn(`${label} retrying (attempt=${attempt}, delayMs=${delayMs}):`, error); } });
+            const existing = await withRetries(() => ExchangeService.getOrderDetail(livePosition.symbol, clientOrderId), { label: `[COMB] getOrderDetail existing (${kind})`, retries: 5, minDelayMs: 5000, isTransientError, onRetry: ({ attempt, delayMs, error, label }) => { console.warn(`${label} retrying (attempt=${attempt}, delayMs=${delayMs}):`, error); } });
             if (existing) return;
             throw err;
           }
         },
-        { label: "[COMB] placeOrder (partial readd)", retries: 5, minDelayMs: 5000, isTransientError, onRetry: (o) => console.warn(`${o.label} retrying:`, o.error) }
+        { label: `[COMB] placeOrder (${kind})`, retries: 5, minDelayMs: 5000, isTransientError, onRetry: (o) => console.warn(`${o.label} retrying:`, o.error) }
       );
       let fillPrice = 0;
       try {
         const fillUpdateResp = await orderHandle?.wait();
         fillPrice = fillUpdateResp?.executionPrice ?? 0;
       } catch {
-        const orderDetail = await withRetries(() => ExchangeService.getOrderDetail(livePosition.symbol, clientOrderId), { label: "[COMB] getOrderDetail (partial readd)", retries: 5, minDelayMs: 5000, isTransientError, onRetry: ({ attempt, delayMs, error, label }) => { console.warn(`${label} retrying (attempt=${attempt}, delayMs=${delayMs}):`, error); } });
+        const orderDetail = await withRetries(() => ExchangeService.getOrderDetail(livePosition.symbol, clientOrderId), { label: `[COMB] getOrderDetail (${kind})`, retries: 5, minDelayMs: 5000, isTransientError, onRetry: ({ attempt, delayMs, error, label }) => { console.warn(`${label} retrying (attempt=${attempt}, delayMs=${delayMs}):`, error); } });
         fillPrice = orderDetail?.avgPrice ?? 0;
       }
       if (!(fillPrice > 0)) fillPrice = markPrice;
       const position = await withRetries(
         () => ExchangeService.getPosition(this.bot.symbol),
-        { label: "[COMB] getPosition after partial readd", retries: 5, minDelayMs: 5000, isTransientError, onRetry: (o) => console.warn(`${o.label} retrying:`, o.error) }
+        { label: `[COMB] getPosition after ${kind}`, retries: 5, minDelayMs: 5000, isTransientError, onRetry: (o) => console.warn(`${o.label} retrying:`, o.error) }
       );
-      if (!position) throw new Error("[COMB] Position missing after re-add");
+      if (!position) throw new Error(`[COMB] Position missing after ${kind}`);
       this.bot.queueMsg(this.formatOrderDetailMsg({
         id: orderResp?.orderId!,
         symbol: this.bot.symbol,
@@ -406,7 +409,7 @@ Updated: ${new Date(order.updateTs).toISOString()}`;
         side: orderSide,
         status: "filled",
         type: "market",
-      }, "PARTIAL RE-ADD ORDER"));
+      }, kind === "scale-in" ? "SCALE-IN ORDER" : "PARTIAL RE-ADD ORDER"));
       return { fillPrice, addedQty: baseAmt, position };
     } catch (e) {
       orderHandle?.cancel();

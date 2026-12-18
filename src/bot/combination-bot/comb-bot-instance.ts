@@ -37,6 +37,7 @@ import CombTelegramHandler from "./comb-telegram-handler";
 import type { ICandleInfo, IPosition, ISymbolInfo, TPositionSide } from "@/services/exchange-service/exchange-type";
 import { calc_UnrealizedPnl, calcLiquidationPrice } from "@/utils/maths.util";
 import CombinationBot from "./combination-bot";
+import { maintenanceMarginRateForNotional } from "./dashboard-engine/backtest/trailMultOptimization/trailMultRunBacktest.js";
 
 /** en-US grouping for Telegram (e.g. 6,000.5); maxFractionDigits caps decimal places. */
 function formatEnUsNumber(n: number, maxFractionDigits: number): string {
@@ -252,6 +253,19 @@ class CombBotInstance {
   partialCycleDidPartial = false;
   /** Re-add trigger price for the chart when a scale-in is armed. */
   currPartialReaddPrice?: number;
+  /** Scale-in (pyramiding): ROM % of margin from the original entry, on a closed 1m bar, that triggers the add. */
+  scaleInMinUnrealizedPnlPercent?: number;
+  /** Scale-in size as % of the entry margin. */
+  scaleInMarginPercent?: number;
+  /** Margin of this position at entry; the scale-in adds a percent of it. */
+  scaleInEntryMargin?: number;
+  /** True once this position has scaled in (or the add was attempted). Once per position. */
+  scaleInDone = false;
+  /** True while the SL sits in front of the combined liquidation instead of at the entry SL. */
+  scaleInStopGuardActive = false;
+  /** Liquidation of the combined position, as the exchange reports it. */
+  scaleInLiquidationPrice?: number;
+  private scaleInBracketWarned = false;
   /** Latest breakout signal from the candle watcher (S/R, ROC high/low, consolidation). */
   lastSignalResult: CombSignalResult | null = null;
   /** Signal snapshot taken at entry; used for bad-entry ROC/SR and consolidation window. */
@@ -416,6 +430,8 @@ class CombBotInstance {
     this.partialTpRocThreshold = config.PARTIAL_TP_ROC_THRESHOLD;
     this.partialTpReaddRomPercent = config.PARTIAL_TP_READD_ROM_PERCENT;
     this.partialTpRepeatCycle = config.PARTIAL_TP_REPEAT_CYCLE !== false;
+    this.scaleInMinUnrealizedPnlPercent = config.SCALE_IN_MIN_UNREALIZED_PNL_PERCENT;
+    this.scaleInMarginPercent = config.SCALE_IN_MARGIN_PERCENT;
     this.badEntryFilters = resolveCombBadEntryFilters({
       badEntryFilters: config.BAD_ENTRY_FILTERS,
     });
@@ -557,9 +573,10 @@ class CombBotInstance {
       return;
     }
     const exitFill = this.quantizeToTick(close, position.side === "long" ? "down" : "up");
-    const unrealizedPnl = this.pnlPercentOfMargin(position.side, position.avgPrice, exitFill);
+    const entryPrice = this.positionEntryPrice(position);
+    const unrealizedPnl = this.pnlPercentOfMargin(position.side, entryPrice, exitFill);
     const bestPrice = position.side === "long" ? closedCandle.highPrice : closedCandle.lowPrice;
-    const bestPnl = this.pnlPercentOfMargin(position.side, position.avgPrice, bestPrice);
+    const bestPnl = this.pnlPercentOfMargin(position.side, entryPrice, bestPrice);
     if (bestPnl != null) {
       this.badEntryMfePercent =
         this.badEntryMfePercent == null ? bestPnl : Math.max(this.badEntryMfePercent, bestPnl);
@@ -660,9 +677,24 @@ class CombBotInstance {
     const pos = this.currActivePosition;
     if (!pos || !this.isMarginStopLossEnabled()) {
       this.currStopLossPrice = undefined;
-      return;
+    } else {
+      this.currStopLossPrice = this.computeStopLossPrice(this.positionEntryPrice(pos), pos.side);
     }
-    this.currStopLossPrice = this.computeStopLossPrice(pos.avgPrice, pos.side);
+    this.applyScaleInStopGuard();
+  }
+
+  /**
+   * Entry the rules measure from (SL, TP, entry filters, trail cut, partial TP, scale-in).
+   * Stays at the original fill after a re-add or a scale-in moves the exchange average, as in the dashboard.
+   */
+  positionEntryPrice(pos: IPosition): number {
+    const entry = this.partialCycleEntryPrice;
+    return entry != null && entry > 0 ? entry : pos.avgPrice;
+  }
+
+  /** A stop is armed: the margin SL, or the scale-in guard in front of the liquidation. */
+  hasActiveStopLoss(): boolean {
+    return this.currStopLossPrice != null && (this.isMarginStopLossEnabled() || this.scaleInStopGuardActive);
   }
 
   /** Recompute currTakeProfitPrice from the active position (e.g. after open or /set_tp). */
@@ -672,7 +704,7 @@ class CombBotInstance {
       this.currTakeProfitPrice = undefined;
       return;
     }
-    this.currTakeProfitPrice = this.computeTakeProfitPrice(pos.avgPrice, pos.side);
+    this.currTakeProfitPrice = this.computeTakeProfitPrice(this.positionEntryPrice(pos), pos.side);
   }
 
   formatMarginStopLossStatus(pricePrecision?: number): string {
@@ -1018,6 +1050,7 @@ class CombBotInstance {
     if (!Number.isFinite(percent) || percent <= 0) {
       this.marginStopLossPercent = undefined;
       this.currStopLossPrice = undefined;
+      this.applyScaleInStopGuard();
       return;
     }
     this.marginStopLossPercent = percent;
@@ -1057,10 +1090,13 @@ class CombBotInstance {
     this.partialCycleDidPartial = false;
     this.partialCycleEntryPrice = undefined;
     this.currPartialReaddPrice = undefined;
+    this.resetScaleInState();
   }
 
+  /** Call on entry, after the trade margin is locked. Also starts the scale-in state. */
   beginPartialCycle(entryPrice: number): void {
     this.resetPartialCycleState();
+    this.scaleInEntryMargin = this.currPositionTradeMargin ?? this.currActivePosition?.initialMargin ?? this.margin;
     if (!(entryPrice > 0)) return;
     this.partialCycleEntryPrice = entryPrice;
   }
@@ -1230,6 +1266,7 @@ class CombBotInstance {
       }
 
       this.partialCycleDidPartial = true;
+      if (this.scaleInDone) await this.refreshScaleInLiquidationFromExchange();
       if (armPartialReadd(romNow, this.partialTpReaddRomPercent!)) {
         this.partialReaddArmed = true;
         this.partialCycleClosedNotional = closedNotional;
@@ -1279,6 +1316,7 @@ class CombBotInstance {
       this.partialReaddArmed = false;
       this.partialCycleClosedNotional = 0;
       this.currPartialReaddPrice = undefined;
+      this.applyScaleInStopGuard();
 
       const message =
         `🟢 Partial TP SR+ROC re-add (${added.position.side})\n` +
@@ -1295,6 +1333,191 @@ class CombBotInstance {
     } finally {
       this.isClosingPosition = false;
     }
+  }
+
+  isScaleInEnabled(): boolean {
+    return (
+      this.scaleInMinUnrealizedPnlPercent != null &&
+      Number.isFinite(this.scaleInMinUnrealizedPnlPercent) &&
+      this.scaleInMinUnrealizedPnlPercent > 0 &&
+      this.scaleInMarginPercent != null &&
+      Number.isFinite(this.scaleInMarginPercent) &&
+      this.scaleInMarginPercent > 0
+    );
+  }
+
+  resetScaleInState(): void {
+    this.scaleInDone = false;
+    this.scaleInStopGuardActive = false;
+    this.scaleInLiquidationPrice = undefined;
+    this.scaleInEntryMargin = undefined;
+    this.scaleInBracketWarned = false;
+  }
+
+  /**
+   * Dashboard `_checkScaleIn`: once per position, on the closed 1m candle, when ROM from the original
+   * entry (close slipped by the fill buffer) is above `scaleInMinUnrealizedPnlPercent`, add
+   * `scaleInMarginPercent`% of the entry margin to the exchange position. Runs after the partial TP cycle.
+   * Skipped when no leverage bracket allows the combined notional at this leverage.
+   */
+  async checkScaleInOnCandleClose(closedCandleOpenMs: number): Promise<void> {
+    if (!this.isScaleInEnabled() || this.scaleInDone) return;
+    if (this.justManuallyClosedBy || this.isClosingPosition || !this.currActivePosition) return;
+    if (this.currentState !== this.waitForResolveState) return;
+    if (this.currActivePosition.marginMode === "virtual") return;
+
+    const position = this.currActivePosition;
+    const entryPrice = this.positionEntryPrice(position);
+    const entryMargin = this.scaleInEntryMargin;
+    if (!(entryPrice > 0) || !(this.leverage > 0) || entryMargin == null || !(entryMargin > 0)) return;
+
+    const closedCandle = this.currCandles.find((candle) => candle.openTime === closedCandleOpenMs);
+    const closePx = closedCandle?.closePrice;
+    if (!closedCandle || closePx == null || !Number.isFinite(closePx) || !(closePx > 0)) return;
+
+    const side = position.side;
+    const romNow = this.pnlPercentOfMargin(side, entryPrice, this.srRocSlipFill(side, closePx, true));
+    if (romNow == null || !(romNow > this.scaleInMinUnrealizedPnlPercent!)) return;
+
+    const addMargin = new BigNumber(entryMargin).times(this.scaleInMarginPercent!).div(100).toNumber();
+    const addNotional = new BigNumber(addMargin).times(this.leverage).toNumber();
+    if (!(addNotional > 0)) return;
+    const currentMargin = this.currPositionTradeMargin ?? position.initialMargin;
+    const totalNotional = new BigNumber(currentMargin).plus(addMargin).times(this.leverage).toNumber();
+    const brackets = this.symbolInfo?.leverageBrackets ?? [];
+    if (brackets.length && maintenanceMarginRateForNotional(brackets, totalNotional, this.leverage) == null) {
+      if (!this.scaleInBracketWarned) {
+        this.scaleInBracketWarned = true;
+        this.queueMsg(
+          `Scale-in skipped for ${this.symbol}: no leverage bracket allows ${totalNotional.toFixed(2)} USDT notional at X${this.leverage}.`
+        );
+      }
+      return;
+    }
+
+    await this.executeScaleIn(addMargin, addNotional, romNow);
+  }
+
+  private async executeScaleIn(addMargin: number, addNotional: number, romNow: number): Promise<void> {
+    // Once per position, also on failure: a retry after an order that did fill would add twice.
+    this.scaleInDone = true;
+    this.isClosingPosition = true;
+    try {
+      const added = await this.orderExecutor.partialReadd(addNotional, "scale-in");
+      this.currActivePosition = added.position;
+      if (this.currPositionTradeMargin != null) {
+        this.currPositionTradeMargin = new BigNumber(this.currPositionTradeMargin).plus(addMargin).toNumber();
+      }
+      const addFee = new BigNumber(addNotional).times(CombBotInstance.DASHBOARD_FEE_RATE).toNumber();
+      this.totalActualCalculatedProfit = new BigNumber(this.totalActualCalculatedProfit).minus(addFee).toNumber();
+      this.applyEquityDelta(-addFee, "virtual_close");
+      if (this.isFixedBankrollEnabled()) {
+        this.applyFixedBankrollDelta(-addFee, "virtual_close");
+      }
+      this.applyScaleInStopGuard();
+
+      const liq = this.scaleInLiquidationPrice;
+      const message =
+        `➕ Scale-in (${added.position.side})\n` +
+        `Added ${addMargin.toFixed(4)} USDT margin (${formatEnUsNumber(this.scaleInMarginPercent!, 4)}% of entry margin) at ${added.fillPrice}\n` +
+        `ROM at add: ${romNow.toFixed(2)}% of margin\n` +
+        `Size: ${added.position.size} | Avg: ${added.position.avgPrice} | Liq: ${liq ?? "N/A"}\n` +
+        `Stop loss: ${this.currStopLossPrice ?? "none"}${this.scaleInStopGuardActive ? " (moved in front of the liquidation)" : ""}\n` +
+        `Entry fee: ${addFee.toFixed(4)} USDT`;
+      this.queueMsgPriority(message);
+      console.log(
+        `[COMB] scale-in symbol=${this.symbol} fill=${added.fillPrice} qty=${added.addedQty} margin=${addMargin} liq=${liq} sl=${this.currStopLossPrice} guard=${this.scaleInStopGuardActive}`
+      );
+    } catch (error) {
+      console.error(`[COMB] scale-in failed symbol=${this.symbol}:`, error);
+      this.queueMsgPriority(
+        `⚠️ Scale-in failed for ${this.symbol}. It will not retry for this position. Check the exchange position size.`
+      );
+      await this.refreshScaleInLiquidationFromExchange();
+    } finally {
+      this.isClosingPosition = false;
+    }
+  }
+
+  /** After a size change on a scaled-in position, read the exchange liquidation and move the guard. */
+  private async refreshScaleInLiquidationFromExchange(): Promise<void> {
+    try {
+      const live = await ExchangeService.getPosition(this.symbol);
+      if (live && this.currActivePosition && live.side === this.currActivePosition.side) {
+        this.currActivePosition.liquidationPrice = live.liquidationPrice;
+        this.currActivePosition.size = live.size;
+        this.currActivePosition.avgPrice = live.avgPrice;
+      }
+    } catch (error) {
+      console.warn(`[COMB] scale-in liquidation refresh failed symbol=${this.symbol}:`, error);
+    }
+    this.applyScaleInStopGuard();
+  }
+
+  /**
+   * Isolated liquidation of the current position from brackets (fallback when the exchange gives none).
+   * Same formula as the dashboard: margin − (maintenance margin − fee estimate), spread over the size.
+   */
+  private estimateLiquidationPrice(pos: IPosition): number | undefined {
+    const margin = this.currPositionTradeMargin ?? pos.initialMargin;
+    const size = Math.abs(pos.size);
+    if (!(margin > 0) || !(size > 0) || !(this.leverage > 0)) return undefined;
+    const notional = new BigNumber(margin).times(this.leverage);
+    const brackets = this.symbolInfo?.leverageBrackets ?? [];
+    const rate = brackets.length
+      ? maintenanceMarginRateForNotional(brackets, notional.toNumber(), this.leverage)
+      : this.symbolInfo?.maintenanceMarginRate;
+    if (rate == null || !(rate > 0)) return undefined;
+    const avgEntry = notional.div(size);
+    const mm = notional.times(rate).minus(notional.times(CombBotInstance.DASHBOARD_FEE_RATE));
+    const dist = new BigNumber(margin).minus(mm).div(size);
+    const liq = pos.side === "long" ? avgEntry.minus(dist).toNumber() : avgEntry.plus(dist).toNumber();
+    return liq > 0 ? this.quantizeToTick(liq, pos.side === "long" ? "down" : "up") : undefined;
+  }
+
+  /**
+   * Dashboard `_guardStopLossInFrontOfLiquidation`: the add pulls the liquidation toward the entry,
+   * often in front of the entry SL; the exchange would then liquidate (whole margin) before the SL.
+   * The SL is the closer of the entry SL and a level one fill buffer (0.1%) in front of the liquidation,
+   * and goes back to the entry SL when the liquidation moves away.
+   */
+  applyScaleInStopGuard(): void {
+    const pos = this.currActivePosition;
+    if (!this.scaleInDone || !pos) {
+      this.scaleInStopGuardActive = false;
+      return;
+    }
+    const side = pos.side;
+    const exchangeLiq = pos.liquidationPrice;
+    const liq =
+      Number.isFinite(exchangeLiq) && exchangeLiq > 0 ? exchangeLiq : this.estimateLiquidationPrice(pos);
+    this.scaleInLiquidationPrice = liq;
+    const entrySl = this.isMarginStopLossEnabled()
+      ? this.computeStopLossPrice(this.positionEntryPrice(pos), side)
+      : undefined;
+    if (liq == null || !(liq > 0)) {
+      this.scaleInStopGuardActive = false;
+      this.currStopLossPrice = entrySl;
+      return;
+    }
+    const guard =
+      side === "long"
+        ? this.quantizeToTick(liq * (1 + ADVERSE_SLIPPAGE_FRAC), "up")
+        : this.quantizeToTick(liq * (1 - ADVERSE_SLIPPAGE_FRAC), "down");
+    const guardIsCloser = entrySl == null || (side === "long" ? entrySl < guard : entrySl > guard);
+    this.scaleInStopGuardActive = guardIsCloser;
+    this.currStopLossPrice = guardIsCloser ? guard : entrySl;
+  }
+
+  formatScaleInStatus(): string {
+    if (!this.isScaleInEnabled()) return "Scale-in: disabled";
+    const base =
+      `Scale-in: add ${formatEnUsNumber(this.scaleInMarginPercent!, 4)}% of entry margin once ` +
+      `when ROM > ${formatEnUsNumber(this.scaleInMinUnrealizedPnlPercent!, 4)}%`;
+    if (!this.currActivePosition) return base;
+    if (!this.scaleInDone) return `${base} (waiting)`;
+    const guard = this.scaleInStopGuardActive ? `, SL guard ${this.currStopLossPrice}` : "";
+    return `${base} (done, liq ${this.scaleInLiquidationPrice ?? "N/A"}${guard})`;
   }
 
   formatPartialTakeProfitStatus(pricePrecision?: number): string {

@@ -253,6 +253,25 @@ function loadCombConfigForBot(botIndex: number): CombInstanceConfig {
       : !["false", "0", "no"].includes(partialTpRepeatRaw.trim().toLowerCase());
   const partialTpEnabled =
     partialTpAmount != null && partialTpSrRange != null && partialTpRoc != null && partialTpReaddRom != null;
+  const scaleInTriggerRaw = envNumRequired(prefix + "SCALE_IN_MIN_UNREALIZED_PNL_PERCENT");
+  const scaleInMarginRaw = envNumRequired(prefix + "SCALE_IN_MARGIN_PERCENT");
+  const scaleInTrigger =
+    scaleInTriggerRaw !== undefined && Number.isFinite(scaleInTriggerRaw) && scaleInTriggerRaw > 0
+      ? scaleInTriggerRaw
+      : undefined;
+  const scaleInMargin =
+    scaleInMarginRaw !== undefined && Number.isFinite(scaleInMarginRaw) && scaleInMarginRaw > 0 && scaleInMarginRaw <= 1000
+      ? scaleInMarginRaw
+      : undefined;
+  const scaleInEnabled = scaleInTrigger != null && scaleInMargin != null;
+  if ((scaleInTriggerRaw !== undefined || scaleInMarginRaw !== undefined) && !scaleInEnabled) {
+    const message =
+      `[COMB] Combination-bot stopped: COMB_BOT_${botIndex}_SCALE_IN_MIN_UNREALIZED_PNL_PERCENT (> 0) and ` +
+      `COMB_BOT_${botIndex}_SCALE_IN_MARGIN_PERCENT (0–1000) must both be set to enable scale-in.`;
+    console.error(message);
+    TelegramService.queueMsg(message, process.env.TELEGRAM_CHAT_ID);
+    process.exit(1);
+  }
   const badEntryFilters = parseCombBadEntryFiltersJson(envStrRequired(prefix + "BAD_ENTRY_FILTERS"));
   const marginTradeMode = parseCombTradeMarginMode(String(config.MARGIN_TRADE_MODE ?? ""));
   if (!marginTradeMode) {
@@ -313,6 +332,8 @@ function loadCombConfigForBot(botIndex: number): CombInstanceConfig {
     PARTIAL_TP_ROC_THRESHOLD: partialTpEnabled ? partialTpRoc : undefined,
     PARTIAL_TP_READD_ROM_PERCENT: partialTpEnabled ? partialTpReaddRom : undefined,
     PARTIAL_TP_REPEAT_CYCLE: partialTpEnabled ? partialTpRepeatCycle : undefined,
+    SCALE_IN_MIN_UNREALIZED_PNL_PERCENT: scaleInEnabled ? scaleInTrigger : undefined,
+    SCALE_IN_MARGIN_PERCENT: scaleInEnabled ? scaleInMargin : undefined,
     BAD_ENTRY_FILTERS: badEntryFilters,
     PREVENT_REOPT_CLOSE: envBool(prefix + "PREVENT_REOPT_CLOSE", false),
     MARGIN_TRADE_MODE: marginTradeMode,
@@ -1083,6 +1104,8 @@ class CombinationBot {
       PARTIAL_TP_ROC_THRESHOLD: defaults.partialTpRocThreshold,
       PARTIAL_TP_READD_ROM_PERCENT: defaults.partialTpReaddRomPercent,
       PARTIAL_TP_REPEAT_CYCLE: defaults.partialTpRepeatCycle,
+      SCALE_IN_MIN_UNREALIZED_PNL_PERCENT: defaults.scaleInMinUnrealizedPnlPercent,
+      SCALE_IN_MARGIN_PERCENT: defaults.scaleInMarginPercent,
       BAD_ENTRY_FILTERS: defaults.badEntryFilters,
       PREVENT_REOPT_CLOSE: defaults.preventReoptClose,
       TRAIL_CUT_PERCENT: defaults.trailCutPercent,
