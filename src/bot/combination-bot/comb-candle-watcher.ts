@@ -338,14 +338,19 @@ class CombCandleWatcher {
       const hardTpMsg = this.bot.isHardTakeProfitEnabled()
         ? `\n${this.bot.formatHardTakeProfitStatus()}`
         : "";
-      const partialTpMsg = this.bot.isPartialTakeProfitEnabled()
-        ? `\n${this.bot.formatPartialTakeProfitStatus()}`
+      const partialTpLive = this.bot.isPartialTakeProfitEnabled()
+        ? this.bot.formatPartialTakeProfitStatus(undefined, true)
         : "";
-      const scaleInMsg = this.bot.isScaleInEnabled()
-        ? `\n${this.bot.formatScaleInStatus()}`
-        : "";
+      const partialTpMsg = partialTpLive ? `\n${partialTpLive}` : "";
+      const scaleInLive = this.bot.isScaleInEnabled() ? this.bot.formatScaleInStatus(true) : "";
+      const scaleInMsg = scaleInLive ? `\n${scaleInLive}` : "";
+      const tempMult = this.bot.temporaryTrailMultiplier;
       const paramsMsg =
-        `\nCurrent trailing multiplier: ${effectiveMult}${this.bot.temporaryTrailMultiplier != null ? " (temp)" : ""}`;
+        `\nCurrent trailing multiplier: ${effectiveMult}` +
+        (tempMult != null
+          ? ` (kept for this position by prevent close on reopt; the next position uses ×${this.bot.trailingStopMultiplier})`
+          : "") +
+        `\nPrevent close on reopt: ${this.bot.preventReoptClose ? "ON (an open position survives the reopt)" : "OFF (reopt closes an open position)"}`;
       const optimizationAgeMsg = formatCombOptimizationAgeMessage(this.bot, now.getTime());
       const closedIndicator = formatCombJustManuallyClosedIndicator(this.bot.justManuallyClosedBy, this.bot.lastNetPnl);
       const rocHighVal =
@@ -353,16 +358,21 @@ class CombCandleWatcher {
       const rocLowVal =
         signalResult.roc != null ? `${(signalResult.roc.rocLow * 100).toFixed(2)}%` : "N/A";
       const stdDevVal =
-        signalResult.stdDev != null ? signalResult.stdDev.toFixed(4) : "N/A";
+        signalResult.stdDev != null ? `${signalResult.stdDev.toFixed(4)}%` : "N/A";
       const consolidationMsg = position
         ? `\nIs consolidation after breakout: ${this.bot.isConsolidationAfterBreakout}`
         : "";
-      const badEntryMsg = position
-        ? `\nBad entry flagged: ${this.bot.isBadEntrySignal ? "yes" : "no"}`
-        : "";
+      const filterLive = position ? this.bot.formatEntryFilterLiveStatus() : null;
+      const badEntryMsg = filterLive ? `\n${filterLive}` : "";
 
       const currLtpPrice = await ExchangeService.getLTPPrice(this.bot.symbol);
       const currPnl = !!this.bot.currActivePosition ? calc_UnrealizedPnl(this.bot.currActivePosition, currLtpPrice) : 0;
+      const romNow =
+        this.bot.currActivePosition && !this.bot.justManuallyClosedBy ? this.bot.romFromEntry(currLtpPrice) : null;
+      const romMsg =
+        romNow != null
+          ? `\nROM from entry: ${romNow > 0 ? "+" : ""}${romNow.toFixed(2)}% (what SL, filters, partial TP and scale-in read)`
+          : "";
       const pnlIndicator = currPnl >= 0 ? "🟩" : "🟥";
       const liqMsg = formatCombLiquidationLine(this.bot.currActivePosition, this.bot.pricePrecision);
       const positionDetailMsg = formatCombPositionDetailLines(
@@ -382,7 +392,7 @@ class CombCandleWatcher {
         `StdDev: ${stdDevVal} | NormATR: ${normAtrVal}${consolidationMsg}\n` +
         `Resistance: ${quantizedResistance !== null ? quantizedResistance.toLocaleString() : "N/A"} (Trigger): ${this.bot.longTrigger !== null ? this.bot.longTrigger.toLocaleString() : "N/A"}\n` +
         `Support: ${quantizedSupport !== null ? quantizedSupport.toLocaleString() : "N/A"} (Trigger): ${this.bot.shortTrigger !== null ? this.bot.shortTrigger.toLocaleString() : "N/A"}\n` +
-        `S/R Range: ${srRangeVal}\n\n--Closing Params--${badEntryMsg}${positionDetailMsg}${liqMsg}${trailingMsg}${trailCutMsg}${virtualTrailMsg}${marginSlMsg}${hardTpMsg}${partialTpMsg}${scaleInMsg}\n\n--Trail Settings--${paramsMsg}${optimizationAgeMsg}\n${closedIndicator}`
+        `S/R Range: ${srRangeVal}\n\n--Closing Params--${romMsg}${badEntryMsg}${positionDetailMsg}${liqMsg}${trailingMsg}${trailCutMsg}${virtualTrailMsg}${marginSlMsg}${hardTpMsg}${partialTpMsg}${scaleInMsg}\n\n--Trail Settings--${paramsMsg}${optimizationAgeMsg}\n${closedIndicator}`
       );
       this.bot.lastSRUpdateTime = Date.now();
     } catch (err) {

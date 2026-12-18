@@ -82,7 +82,10 @@ Trigger buffer percentage: ${this.bot.triggerBufferPercentage}%
 ${this.bot.formatMarginStopLossStatus()}
 ${this.bot.formatHardTakeProfitStatus()}
 ${this.bot.formatBadEntryStatus()}
+${this.bot.formatPartialTakeProfitStatus()}
+${this.bot.formatScaleInStatus()}
 ${this.bot.formatTrailCutStatus()}
+${this.bot.formatPreventReoptStatus()}
 
 Optimization window: ${this.bot.optimizationWindowMinutes} minutes
 Update interval: ${this.bot.updateIntervalMinutes} minutes

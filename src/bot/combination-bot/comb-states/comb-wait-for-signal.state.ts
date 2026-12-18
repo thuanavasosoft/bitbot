@@ -5,6 +5,7 @@ import BigNumber from "bignumber.js";
 import { EEventBusEventType } from "@/utils/event-bus.util";
 import type CombBotInstance from "../comb-bot-instance";
 import { matchingBadEntryFilters } from "../comb-bad-entry-filters";
+import { describeEntryValues } from "../comb-msg-format";
 
 type EntryGuardResult = {
   allowed: boolean;
@@ -274,10 +275,19 @@ Price Diff(pips): ${icon} ${priceDiff}
           const tpLine = this.bot.isHardTakeProfitEnabled()
             ? `\n${this.bot.formatHardTakeProfitStatus()}`
             : "";
-          const badEntryLine = this.bot.isBadEntryCloseEnabled()
-            ? `\n${this.bot.formatBadEntryStatus()}`
+          const filterLines = this.bot.badEntryFilters.length
+            ? `\n${describeEntryValues(this.bot.lastEntrySignal, posDir)}\n${this.bot.formatEntryFilterLiveStatus() ?? ""}`
             : "";
-          this.bot.queueMsg(`🥳 New position opened\n${this.bot.formatEquityStatus()}\n${getPositionDetailMsg(position)}${slLine}${tpLine}${badEntryLine}`);
+          const scaleInLine = this.bot.isScaleInEnabled() ? `\n${this.bot.formatScaleInStatus(true)}` : "";
+          const partialLine = this.bot.isPartialTakeProfitEnabled()
+            ? `\n${this.bot.formatPartialTakeProfitStatus(undefined, true)}`
+            : "";
+          const trailCutLine = this.bot.isTrailCutEnabled() ? `\n${this.bot.formatTrailCutStatus()}` : "";
+          this.bot.queueMsg(
+            `🥳 New ${posDir.toUpperCase()} position opened (${this.bot.symbol})\n${this.bot.formatEquityStatus()}\n${getPositionDetailMsg(position)}` +
+              `\n\n-- What can close or change it --${slLine}${tpLine}${filterLines}${scaleInLine}${partialLine}${trailCutLine}` +
+              `\nTrail multiplier: ×${this.bot.getEffectiveTrailMultiplier()}\n${this.bot.formatPreventReoptStatus()}`
+          );
           await this.bot.combinationBot.handleMinorityPreventionAfterOpen(this.bot);
           this.bot.stateBus.emit(EEventBusEventType.StateChange);
         } finally {

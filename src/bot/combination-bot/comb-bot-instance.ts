@@ -34,6 +34,18 @@ import CombStoppedState from "./comb-states/comb-stopped.state";
 import CombCandleWatcher from "./comb-candle-watcher";
 import CombOptimizationLoop from "./comb-optimization-loop";
 import CombTelegramHandler from "./comb-telegram-handler";
+import {
+  VIRTUAL_CLOSE_STATE_NOTE,
+  describeEntryValues,
+  describeFilter,
+  describePreventReoptClose,
+  exitReasonText,
+  fmtFilterRefs,
+  fmtMinutes,
+  fmtPct,
+  fmtSignedPct,
+  matchingFilterIndices,
+} from "./comb-msg-format";
 import type { ICandleInfo, IPosition, ISymbolInfo, TPositionSide } from "@/services/exchange-service/exchange-type";
 import { calc_UnrealizedPnl, calcLiquidationPrice } from "@/utils/maths.util";
 import CombinationBot from "./combination-bot";
@@ -285,6 +297,13 @@ class CombBotInstance {
   /** Max favorable uPnL % of margin from candle extremes, starting 1m after entry. */
   badEntryMfePercent: number | null = null;
   badEntryArmedPullbackFracs: number[] = [];
+  /** Indices (into badEntryFilters) of the filters that armed; for messages only. */
+  badEntryArmedFilterIdx: number[] = [];
+  /** Original entry fill of the scale-in add; for messages only. */
+  scaleInFillPrice?: number;
+  /** Partial TP scale-outs / re-adds on this position; for messages only. */
+  partialScaleOutCount = 0;
+  partialReaddCount = 0;
   /** Trail cut percent in (0, 100). Undefined = off. */
   trailCutPercent?: number;
   trailCutMode: TrailCutMode = "extreme";
@@ -537,6 +556,7 @@ class CombBotInstance {
     this.badEntryCloseArmed = false;
     this.badEntryMfePercent = null;
     this.badEntryArmedPullbackFracs = [];
+    this.badEntryArmedFilterIdx = [];
   }
 
   /**
@@ -596,6 +616,8 @@ class CombBotInstance {
       if (!this.badEntryArmedPullbackFracs.includes(frac)) {
         this.badEntryArmedPullbackFracs.push(frac);
       }
+      const idx = this.badEntryFilters.indexOf(filter);
+      if (idx >= 0 && !this.badEntryArmedFilterIdx.includes(idx)) this.badEntryArmedFilterIdx.push(idx);
     }
     if (!this.badEntryCloseArmed || unrealizedPnl == null) return;
 
@@ -612,11 +634,18 @@ class CombBotInstance {
       `[COMB] badSignal candleClose (${side}) symbol=${this.symbol} closedCandleOpen=${new Date(closedCandleOpenMs).toISOString()}` +
       ` uPnL=${unrealizedPnl} mfe=${mfe}`
     );
+    // Name the armed filter(s) whose pullback rule is met now.
+    const fired = this.badEntryArmedFilterIdx.filter((i) => {
+      const frac = badEntryMfePullbackFraction(this.badEntryFilters[i]);
+      return frac >= 1 || (mfe != null && mfe > 0 && unrealizedPnl <= mfe * frac);
+    });
+    const firedIdx = fired.length ? fired : this.badEntryArmedFilterIdx;
     this.queueMsg(
-      `ℹ️ℹ️ℹ️ Bad entry virtual close at candle close (${side})\n` +
-      `Closed candle open: ${new Date(closedCandleOpenMs).toISOString()}\n` +
-      `Close uPnL: ${unrealizedPnl.toFixed(2)}% of margin | MFE: ${mfe != null ? mfe.toFixed(2) : "n/a"}%\n` +
-      `${this.formatBadEntryStatus()}`
+      `⚡ Quick profit (${side.toUpperCase()}) — entry filter ${fmtFilterRefs(firedIdx) || "?"}\n` +
+      firedIdx.map((i) => describeFilter(this.badEntryFilters[i], i)).join("\n") + "\n" +
+      `${describeEntryValues(this.lastEntrySignal, side)}\n` +
+      `Closed at ROM ${fmtSignedPct(unrealizedPnl)} (peak ${mfe != null ? fmtSignedPct(mfe) : "n/a"}) on the 1m candle of ${new Date(closedCandleOpenMs).toISOString().slice(11, 16)} UTC\n` +
+      VIRTUAL_CLOSE_STATE_NOTE
     );
     await this.virtualClosePosition("bad_signal");
   }
@@ -778,54 +807,77 @@ class CombBotInstance {
     return `stall ${elapsedMin.toFixed(0)}/${needed}m`;
   }
 
+  /** Every entry filter in plain words, plus the live state of the open position. */
   formatBadEntryStatus(): string {
-    if (!this.badEntryFilters.length) return "Entry filter: disabled";
-    const lines = this.badEntryFilters.map((filter, i) => {
-      const action = filter.action === "skip_virtual_open" ? "skip open" : "virtual close";
-      const bits: string[] = [`#${i + 1} ${action}`];
-      const pct = (v: number) => (Math.abs(v) * 100).toFixed(4);
-      if (filter.rocBetween === true) {
-        const longMin = filter.longHighMinThreshold, longMax = filter.longHighThreshold;
-        const shortMin = filter.shortLowMinThreshold, shortMax = filter.shortLowThreshold;
-        if (longMin != null || longMax != null) {
-          bits.push(`long ROC${longMin != null ? ` ≥ ${pct(longMin)}%` : ""}${longMin != null && longMax ? " and" : ""}${longMax ? ` < ${pct(longMax)}%` : ""}`);
-        }
-        if (shortMin != null || shortMax != null) {
-          bits.push(`short ROC${shortMin != null ? ` ≤ -${pct(shortMin)}%` : ""}${shortMin != null && shortMax ? " and" : ""}${shortMax ? ` > -${pct(shortMax)}%` : ""}`);
-        }
-      } else {
-      if (filter.longHighMinThreshold != null && filter.longHighMinThreshold > 0) {
-        bits.push(`long ROC < ${(filter.longHighMinThreshold * 100).toFixed(4)}%`);
-      }
-      if (filter.longHighThreshold != null && filter.longHighThreshold > 0) {
-        bits.push(`long ROC > ${(filter.longHighThreshold * 100).toFixed(4)}%`);
-      }
-      if (filter.shortLowMinThreshold != null && filter.shortLowMinThreshold > 0) {
-        bits.push(`short ROC > -${(Math.abs(filter.shortLowMinThreshold) * 100).toFixed(4)}%`);
-      }
-      if (filter.shortLowThreshold != null && filter.shortLowThreshold !== 0) {
-        bits.push(`short ROC < -${(Math.abs(filter.shortLowThreshold) * 100).toFixed(4)}%`);
-      }
-      }
-      if (filter.minSRPct != null) bits.push(`SR < ${filter.minSRPct}%`);
-      if (filter.maxSRPct != null) bits.push(`SR > ${filter.maxSRPct}%`);
-      if (filter.stdDevMinPercent != null) bits.push(`stdDev ≥ ${filter.stdDevMinPercent}%`);
-      if (filter.stdDevMaxPercent != null) bits.push(`stdDev < ${filter.stdDevMaxPercent}%`);
-      if (filter.action === "virtual_close") {
-        if (filter.minUnrealizedPnlPercent != null) {
-          bits.push(`min close uPnL > ${formatEnUsNumber(filter.minUnrealizedPnlPercent, 4)}%`);
-        }
-        bits.push(filter.requireConsolidation === false ? "no consolidation" : "need consolidation");
-        const pullback = filter.mfePullbackPercent;
-        bits.push(`MFE pullback ${pullback == null ? 100 : pullback}%`);
-      }
-      return bits.join(" | ");
+    if (!this.badEntryFilters.length) return "Entry filters: none";
+    const lines = [
+      `Entry filters (${this.badEntryFilters.length}; each reads the breakout at entry, all its conditions must hold):`,
+      ...this.badEntryFilters.map((f, i) => describeFilter(f, i)),
+    ];
+    const live = this.formatEntryFilterLiveStatus();
+    if (live) lines.push(live);
+    return lines.join("\n");
+  }
+
+  /** One line: which quick-profit filters match the open position, armed state, peak ROM. */
+  formatEntryFilterLiveStatus(): string | null {
+    const pos = this.currActivePosition;
+    if (!pos || !this.badEntryFilters.length || pos.marginMode === "virtual" || this.justManuallyClosedBy) return null;
+    const matches = matchingFilterIndices(this.badEntryFilters, this.lastEntrySignal, pos.side).filter(
+      (i) => this.badEntryFilters[i].action === "virtual_close",
+    );
+    if (!matches.length) return "Entry filters: none match this entry (no quick profit, it rides the trail)";
+    const armed = this.badEntryArmedFilterIdx.length
+      ? `armed: ${fmtFilterRefs(this.badEntryArmedFilterIdx)}`
+      : "not armed yet";
+    const peak = this.badEntryMfePercent != null ? ` · peak ROM ${fmtSignedPct(this.badEntryMfePercent)}` : "";
+    return `Entry filters: ${fmtFilterRefs(matches)} match this entry · ${armed}${peak}`;
+  }
+
+  /** ROM % from the original entry at a price (what SL, filters, partial TP and scale-in read). */
+  romFromEntry(price: number): number | null {
+    const pos = this.currActivePosition;
+    if (!pos) return null;
+    return this.pnlPercentOfMargin(pos.side, this.positionEntryPrice(pos), price);
+  }
+
+  formatPreventReoptStatus(): string {
+    return describePreventReoptClose({
+      enabled: this.preventReoptClose,
+      updateIntervalMinutes: this.updateIntervalMinutes,
+      temporaryTrailMultiplier: this.currActivePosition ? this.temporaryTrailMultiplier : undefined,
+      nextMultiplier: this.trailingStopMultiplier,
     });
-    const live =
-      this.currActivePosition && !this.justManuallyClosedBy
-        ? ` | flagged=${this.isBadEntrySignal ? "yes" : "no"} armed=${this.badEntryCloseArmed ? "yes" : "no"}`
-        : "";
-    return `Entry filter: ${lines.join("; ")}${live}`;
+  }
+
+  /** Summary of the position's path, appended to the PnL message on close. */
+  formatPositionJourney(exitReason: string): string {
+    const pos = this.currActivePosition;
+    if (!pos) return "";
+    const lines = [
+      `Position ${pos.side.toUpperCase()} · entry ${this.positionEntryPrice(pos)} · closed by ${exitReasonText(exitReason)}`,
+    ];
+    if (this.lastEntryTime > 0) {
+      lines.push(`Held: ${fmtMinutes(Math.max(1, Math.round((Date.now() - this.lastEntryTime) / 60_000)))}`);
+    }
+    if (this.badEntryFilters.length && this.lastEntrySignal) {
+      const matches = matchingFilterIndices(this.badEntryFilters, this.lastEntrySignal, pos.side);
+      lines.push(
+        `Entry filters: ${matches.length ? `${fmtFilterRefs(matches)} matched` : "none matched"}` +
+          (this.badEntryArmedFilterIdx.length ? ` · armed ${fmtFilterRefs(this.badEntryArmedFilterIdx)}` : ""),
+      );
+    }
+    if (this.isScaleInEnabled()) {
+      lines.push(
+        this.scaleInDone
+          ? `Scale-in: added ${fmtPct(this.scaleInMarginPercent!)} margin${this.scaleInFillPrice != null ? ` at ${this.scaleInFillPrice}` : ""}`
+          : "Scale-in: not triggered",
+      );
+    }
+    if (this.isPartialTakeProfitEnabled()) {
+      lines.push(`Partial TP: ${this.partialScaleOutCount} scale-out, ${this.partialReaddCount} re-add`);
+    }
+    return lines.join("\n");
   }
 
   private hasRealExchangePosition(): boolean {
@@ -1090,6 +1142,8 @@ class CombBotInstance {
     this.partialCycleDidPartial = false;
     this.partialCycleEntryPrice = undefined;
     this.currPartialReaddPrice = undefined;
+    this.partialScaleOutCount = 0;
+    this.partialReaddCount = 0;
     this.resetScaleInState();
   }
 
@@ -1277,14 +1331,15 @@ class CombBotInstance {
         this.currPartialReaddPrice = undefined;
       }
 
+      this.partialScaleOutCount++;
       const message =
-        `🟣 Partial TP SR+ROC scale-out (${position.side})\n` +
-        `Closed ${this.partialTpAmountPercent}% of size at ${closed.fillPrice}\n` +
-        `ROM at close: ${romNow.toFixed(2)}% of margin\n` +
+        `🟣 Partial TP: closed ${this.partialTpAmountPercent}% of the ${position.side.toUpperCase()} at ${closed.fillPrice}\n` +
+        `Why: live S/R range ≥ ${fmtPct(this.partialTpSrRangePercent!)} and ROC beyond ${+(this.partialTpRocThreshold! * 100).toFixed(4)}% on the last 1m close\n` +
+        `ROM from entry: ${fmtSignedPct(romNow)}\n` +
         `Locked: ${net >= 0 ? "🟩" : "🟥"} ${net.toFixed(4)} USDT\n` +
         (this.partialReaddArmed
-          ? `Re-add armed at ROM ≤ ${formatEnUsNumber(this.partialTpReaddRomPercent!, 4)}%.`
-          : `The remaining position stays open.`);
+          ? `The rest stays open. If ROM falls back to ≤ ${fmtPct(this.partialTpReaddRomPercent!)}, the closed part is bought back.`
+          : `The rest stays open (no buy-back: ROM was not above ${fmtPct(this.partialTpReaddRomPercent!)}).`);
       this.queueMsgPriority(message);
       console.log(
         `[COMB] partial SR+ROC scale-out symbol=${this.symbol} fill=${closed.fillPrice} qty=${closed.closedQty} net=${net.toFixed(4)} readdArmed=${this.partialReaddArmed}`
@@ -1318,10 +1373,11 @@ class CombBotInstance {
       this.currPartialReaddPrice = undefined;
       this.applyScaleInStopGuard();
 
+      this.partialReaddCount++;
       const message =
-        `🟢 Partial TP SR+ROC re-add (${added.position.side})\n` +
-        `Restored ${closedNotional.toFixed(4)} USDT notional at ${added.fillPrice}\n` +
-        `ROM at re-add: ${romNow.toFixed(2)}% of margin\n` +
+        `🟢 Partial TP buy-back (${added.position.side.toUpperCase()}): ROM fell back to ${fmtSignedPct(romNow)} (≤ ${fmtPct(this.partialTpReaddRomPercent!)})\n` +
+        `Bought back ${closedNotional.toFixed(2)} USDT notional at ${added.fillPrice}; the position is full size again\n` +
+        `Rules still read the original entry ${this.positionEntryPrice(added.position)}\n` +
         `Entry fee: ${addFee.toFixed(4)} USDT`;
       this.queueMsgPriority(message);
       console.log(
@@ -1352,6 +1408,7 @@ class CombBotInstance {
     this.scaleInLiquidationPrice = undefined;
     this.scaleInEntryMargin = undefined;
     this.scaleInBracketWarned = false;
+    this.scaleInFillPrice = undefined;
   }
 
   /**
@@ -1416,14 +1473,18 @@ class CombBotInstance {
       }
       this.applyScaleInStopGuard();
 
+      this.scaleInFillPrice = added.fillPrice;
       const liq = this.scaleInLiquidationPrice;
       const message =
-        `➕ Scale-in (${added.position.side})\n` +
-        `Added ${addMargin.toFixed(4)} USDT margin (${formatEnUsNumber(this.scaleInMarginPercent!, 4)}% of entry margin) at ${added.fillPrice}\n` +
-        `ROM at add: ${romNow.toFixed(2)}% of margin\n` +
-        `Size: ${added.position.size} | Avg: ${added.position.avgPrice} | Liq: ${liq ?? "N/A"}\n` +
-        `Stop loss: ${this.currStopLossPrice ?? "none"}${this.scaleInStopGuardActive ? " (moved in front of the liquidation)" : ""}\n` +
-        `Entry fee: ${addFee.toFixed(4)} USDT`;
+        `➕ Scale-in (${added.position.side.toUpperCase()}): a 1m close reached ROM ${fmtSignedPct(romNow)} (> ${fmtPct(this.scaleInMinUnrealizedPnlPercent!)})\n` +
+        `Added ${addMargin.toFixed(2)} USDT margin (${fmtPct(this.scaleInMarginPercent!)} of the entry margin) at ${added.fillPrice}. Once per position.\n` +
+        `Exchange now: size ${added.position.size} · avg ${added.position.avgPrice} · liq ${liq ?? "N/A"}\n` +
+        `Rules (SL, TP, filters, trail cut) still read the original entry ${this.positionEntryPrice(added.position)}\n` +
+        `Stop loss: ${this.currStopLossPrice ?? "none"}` +
+        (this.scaleInStopGuardActive
+          ? " (moved in front of the new liquidation, so a stop now loses more than before the add)"
+          : " (unchanged)") +
+        `\nEntry fee: ${addFee.toFixed(4)} USDT`;
       this.queueMsgPriority(message);
       console.log(
         `[COMB] scale-in symbol=${this.symbol} fill=${added.fillPrice} qty=${added.addedQty} margin=${addMargin} liq=${liq} sl=${this.currStopLossPrice} guard=${this.scaleInStopGuardActive}`
@@ -1509,35 +1570,57 @@ class CombBotInstance {
     this.currStopLossPrice = guardIsCloser ? guard : entrySl;
   }
 
-  formatScaleInStatus(): string {
-    if (!this.isScaleInEnabled()) return "Scale-in: disabled";
-    const base =
-      `Scale-in: add ${formatEnUsNumber(this.scaleInMarginPercent!, 4)}% of entry margin once ` +
-      `when ROM > ${formatEnUsNumber(this.scaleInMinUnrealizedPnlPercent!, 4)}%`;
-    if (!this.currActivePosition) return base;
-    if (!this.scaleInDone) return `${base} (waiting)`;
-    const guard = this.scaleInStopGuardActive ? `, SL guard ${this.currStopLossPrice}` : "";
-    return `${base} (done, liq ${this.scaleInLiquidationPrice ?? "N/A"}${guard})`;
+  /** liveOnly: just the state of the open position (minute message). */
+  formatScaleInStatus(liveOnly = false): string {
+    if (!this.isScaleInEnabled()) return "Scale-in: off";
+    const trigger = fmtPct(this.scaleInMinUnrealizedPnlPercent!);
+    const add = fmtPct(this.scaleInMarginPercent!);
+    const plan =
+      `Scale-in: once per position, when a 1m close is at ROM > ${trigger} (from the original entry), ` +
+      `add ${add} of the entry margin. SL, TP, filters and trail cut keep reading the original entry`;
+    const pos = this.currActivePosition;
+    if (!pos || pos.marginMode === "virtual" || this.justManuallyClosedBy) return liveOnly ? "" : plan;
+    let live: string;
+    if (!this.scaleInDone) {
+      live = `Scale-in: waiting for ROM > ${trigger} (adds ${add} margin)`;
+    } else {
+      const guard = this.scaleInStopGuardActive
+        ? ` · SL moved to ${this.currStopLossPrice} (in front of the liquidation)`
+        : "";
+      live =
+        `Scale-in: done${this.scaleInFillPrice != null ? ` at ${this.scaleInFillPrice}` : ""}` +
+        ` · liq ${this.scaleInLiquidationPrice ?? "N/A"}${guard}`;
+    }
+    return liveOnly ? live : `${plan}\n${live}`;
   }
 
-  formatPartialTakeProfitStatus(pricePrecision?: number): string {
-    if (!this.isPartialTakeProfitEnabled()) return "Partial take profit: disabled";
+  /** liveOnly: just the state of the open position (minute message). */
+  formatPartialTakeProfitStatus(pricePrecision?: number, liveOnly = false): string {
+    if (!this.isPartialTakeProfitEnabled()) return liveOnly ? "" : "Partial TP: off";
     const fd = pricePrecision ?? this.pricePrecision;
-    const rocPct = (this.partialTpRocThreshold! * 100).toFixed(4);
-    const cycle = this.partialTpRepeatCycle ? "repeat" : "once";
-    const lines = [
-      `Partial TP SR+ROC: close ${formatEnUsNumber(this.partialTpAmountPercent!, 4)}% when SR range ≥ ${formatEnUsNumber(this.partialTpSrRangePercent!, 4)}% and ROC ${rocPct}% | re-add at ROM ≤ ${formatEnUsNumber(this.partialTpReaddRomPercent!, 4)}% (${cycle})`,
-    ];
-    if (this.currActivePosition && this.partialReaddArmed) {
+    const sr = fmtPct(this.partialTpSrRangePercent!);
+    const roc = `${+(this.partialTpRocThreshold! * 100).toFixed(4)}%`;
+    const amount = fmtPct(this.partialTpAmountPercent!);
+    const readd = fmtPct(this.partialTpReaddRomPercent!);
+    const plan =
+      `Partial TP: when a 1m close has live S/R range ≥ ${sr} and ROC beyond ${roc} in the trade direction ` +
+      `(position in profit), close ${amount} of the size; if ROM then falls back to ≤ ${readd}, buy it back ` +
+      `(${this.partialTpRepeatCycle ? "repeats" : "once per position"})`;
+    const pos = this.currActivePosition;
+    if (!pos || pos.marginMode === "virtual" || this.justManuallyClosedBy) return liveOnly ? "" : plan;
+    let live: string;
+    if (this.partialReaddArmed) {
       const pricePart =
-        this.currPartialReaddPrice != null
-          ? ` → ${formatEnUsNumber(this.currPartialReaddPrice, fd)}`
-          : "";
-      lines.push(`Re-add armed${pricePart}`);
-    } else if (this.currActivePosition && this.partialCycleDidPartial) {
-      lines.push(this.partialTpRepeatCycle ? "Waiting for next SR+ROC scale-out" : "Cycle complete (once)");
+        this.currPartialReaddPrice != null ? ` (price ${formatEnUsNumber(this.currPartialReaddPrice, fd)})` : "";
+      live = `Partial TP: ${amount} closed · buy-back armed at ROM ≤ ${readd}${pricePart}`;
+    } else if (this.partialCycleDidPartial) {
+      live = this.partialTpRepeatCycle
+        ? `Partial TP: waiting for the next scale-out (${this.partialScaleOutCount} so far)`
+        : `Partial TP: done for this position (${this.partialScaleOutCount} scale-out, ${this.partialReaddCount} buy-back)`;
+    } else {
+      live = `Partial TP: waiting (S/R range ≥ ${sr} and ROC beyond ${roc})`;
     }
-    return lines.join("\n");
+    return liveOnly ? live : `${plan}\n${live}`;
   }
 
   /**
@@ -1963,9 +2046,9 @@ class CombBotInstance {
           naturalGross != null && Number.isFinite(naturalGross) ? naturalGross - fees : null;
         const deltaLines =
           naturalPnl != null
-            ? `\n${pnlSignIcon(virtualPnl)} Virtual PnL: ${virtualPnl.toFixed(4)} USDT` +
-              `\n${pnlSignIcon(naturalPnl)} Natural PnL (counterfactual @ ${naturalMark}): ${naturalPnl.toFixed(4)} USDT` +
-              `\n${pnlSignIcon(virtualPnl - naturalPnl)} Delta (virtual − natural): ${(virtualPnl - naturalPnl).toFixed(4)} USDT`
+            ? `\n${pnlSignIcon(virtualPnl)} Booked (closed earlier): ${virtualPnl.toFixed(4)} USDT` +
+              `\n${pnlSignIcon(naturalPnl)} If held to ${exitReasonDisplay} @ ${naturalMark}: ${naturalPnl.toFixed(4)} USDT` +
+              `\n${pnlSignIcon(virtualPnl - naturalPnl)} Early close gained: ${(virtualPnl - naturalPnl).toFixed(4)} USDT`
             : "";
         if (naturalPnl != null) {
           console.log(
@@ -1973,8 +2056,9 @@ class CombBotInstance {
           );
         }
         this.queueMsg(
-          `⏭️ Position ${closedPosition.id} was already closed (via ${closedVia}) and PnL recorded. Skipping duplicate update, clearing state only.` +
-            deltaLines
+          `🔁 ${this.symbol}: breakout tracking ended by ${exitReasonDisplay}. The bot can enter again.\n` +
+            `The exchange position was already closed earlier (${exitReasonText(closedVia === "close_pos" ? "close_command" : closedVia)}); its PnL is already booked.` +
+            (deltaLines ? `\nCompared with holding until now:${deltaLines}` : "")
         );
       }
 
@@ -1997,7 +2081,8 @@ class CombBotInstance {
           shouldTrackSlippage ? icon : undefined,
           shouldTrackSlippage ? slippage : undefined,
           shouldTrackSlippage ? timeDiffMs : undefined,
-          closedPosition.id
+          closedPosition.id,
+          exitReason,
         );
         this.notifyInstanceEvent({
           type: "position_closed",
@@ -2168,19 +2253,18 @@ class CombBotInstance {
     });
 
     const instanceLabel = `${this.symbol}`;
+    const skipIdx = matchingFilterIndices(this.badEntryFilters, this.lastSignalResult, requestedSide).filter(
+      (i) => this.badEntryFilters[i].action === "skip_virtual_open",
+    );
     const message =
       closedBy === "skip_virtual_open"
-        ? `⏭️ Entry filter skipped the exchange open and simulated an opened ${requestedSide.toUpperCase()} position\n` +
-          `Virtual book is already closed. No exchange order was placed.\n` +
-          `Instance: ${instanceLabel}\n` +
-          `Symbol: ${this.symbol}\n` +
-          `Requested side: ${requestedSide.toUpperCase()}\n` +
+        ? `⏭️ ${this.symbol} ${requestedSide.toUpperCase()} breakout skipped by entry filter ${fmtFilterRefs(skipIdx) || "?"}: no exchange order\n` +
+          skipIdx.map((i) => describeFilter(this.badEntryFilters[i], i)).join("\n") + "\n" +
+          `${describeEntryValues(this.lastSignalResult, requestedSide)}\n` +
+          `Trigger: ${trigger ?? "N/A"} · price ${price} · simulated entry ${entryAvgPrice} (0.1% slippage)\n` +
           `Virtual position ID: ${virtualPosition.id}\n` +
-          `Reference price: ${price}\n` +
-          `Simulated avg entry (0.1% adverse slippage): ${entryAvgPrice}\n` +
-          `Trigger: ${trigger ?? "N/A"}\n` +
-          `${this.formatBadEntryStatus()}\n` +
-          `State will clear only on trailing stop or re-optimization.`
+          `The bot follows this breakout virtually until the normal trailing stop is hit ` +
+          `(or a reoptimization closes it when prevent close on reopt is OFF). No new entry before that.`
         : `🛡️ Minority prevention blocked entry and simulated an opened ${requestedSide.toUpperCase()} virtual position\n` +
           `No exchange order was placed.\n` +
           `Instance: ${instanceLabel}\n` +
@@ -2225,7 +2309,7 @@ class CombBotInstance {
 
     this.isClosingPosition = true;
     try {
-      this.queueMsgPriority(`Closing active position for ${this.symbol}...`);
+      this.queueMsgPriority(`Closing the ${this.symbol} position (${exitReasonText(exitReason)})...`);
       const closedPosition = await this.orderExecutor.triggerCloseSignal(activePosition);
       this.justManuallyClosedBy = justManuallyClosedByFromVirtualExitReason(exitReason);
 
@@ -2254,6 +2338,7 @@ class CombBotInstance {
         slippage,
         timeDiffMs,
         closedPosition.id,
+        exitReason,
       );
       this.virtualCloseNetPnl = netPnl;
       if (this.isFixedBankrollEnabled()) {
@@ -2286,7 +2371,9 @@ class CombBotInstance {
         exitReason,
       });
 
-      this.queueMsgPriority(`✅ ${exitReason} Close request completed for ${this.symbol}. State unchanged.`);
+      this.queueMsgPriority(
+        `✅ ${this.symbol}: exchange position closed by ${exitReasonText(exitReason)}.\n${VIRTUAL_CLOSE_STATE_NOTE}`
+      );
     } finally {
       this.isClosingPosition = false;
     }

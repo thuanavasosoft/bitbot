@@ -685,6 +685,37 @@ class CombinationBot {
     return "unknown";
   }
 
+  /** Compact general status (/fit_update): balance, then one line per symbol. */
+  private async getGeneralFitUpdateMessage(): Promise<string> {
+    const money = (v: number) =>
+      `${v >= 0 ? "🟩 +" : "🟥 "}${v.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+    const lines: string[] = [];
+    const balance = this.instances.length > 0 ? await this.instances[0].combUtils.getExchTotalUsdtBalance() : new BigNumber(0);
+    const start = this.startQuoteBalanceBn ?? null;
+    lines.push(
+      `💼 Balance ${balance.toNumber().toLocaleString("en-US", { maximumFractionDigits: 2 })} USDT` +
+        (start != null ? ` (${money(balance.minus(start).toNumber())} since start)` : ""),
+    );
+    let total = 0;
+    for (const inst of this.instances) {
+      total += inst.totalActualCalculatedProfit;
+      const pos = inst.currActivePosition;
+      let state: string;
+      if (inst.isStopped) state = "⛔ stopped";
+      else if (inst.isPausedByCommand) state = "⏸️ paused";
+      else if (!pos) state = "⏳ waiting";
+      else if (inst.justManuallyClosedBy || pos.marginMode === "virtual") state = `👻 ${pos.side.toUpperCase()} (virtual)`;
+      else {
+        const ltp = await ExchangeService.getLTPPrice(inst.symbol).catch(() => NaN);
+        const rom = Number.isFinite(ltp) ? inst.romFromEntry(ltp) : null;
+        state = `📈 ${pos.side.toUpperCase()}${rom != null ? ` ROM ${rom > 0 ? "+" : ""}${rom.toFixed(1)}%` : ""}`;
+      }
+      lines.push(`${inst.symbol}: ${state} · PnL ${money(inst.totalActualCalculatedProfit)} · ${inst.numberOfTrades} trades`);
+    }
+    lines.push(`Total PnL ${money(total)} USDT`);
+    return lines.join("\n");
+  }
+
   private async getGeneralFullUpdateMessage(): Promise<string> {
     const lines: string[] = ["[COMB] General – full update", ""];
     lines.push(`Label: ${this.label}`);
@@ -889,6 +920,8 @@ class CombinationBot {
         para,
         "/chat_id — Show current chat id (Telegram global command).",
         para,
+        "/fit_update — Short status: position, ROM, stops, filters, PnL.",
+        para,
         "/full_update — Show a full status report.",
         para,
         "/pnl_graph — Render the PnL progression chart.",
@@ -956,7 +989,9 @@ class CombinationBot {
       para,
       "/chat_id — Show current chat id (Telegram global command).",
       para,
-      "/full_update — Show a full status report.",
+      "/fit_update — Short status: position, ROM, stops, filters, PnL.",
+        para,
+        "/full_update — Show a full status report.",
       para,
       "/pnl_graph — Render the PnL progression chart.",
       para,
@@ -1348,6 +1383,25 @@ class CombinationBot {
       try {
         const msg = await bot.telegramHandler.getFullUpdateMessage();
         TelegramService.queueMsgPriority(msg, bot.telegramChatId);
+      } catch (err) {
+        TelegramService.queueMsg(`Failed to get update: ${err instanceof Error ? err.message : String(err)}`, String(chatId));
+      }
+    });
+
+    TelegramService.appendTgCmdHandler("fit_update", async (ctx) => {
+      const chatId = ctx.chat?.id;
+      if (chatId === undefined) return;
+      try {
+        if (this.isGeneralChat(chatId)) {
+          TelegramService.queueMsgPriority(await this.getGeneralFitUpdateMessage(), this.generalChatId);
+          return;
+        }
+        const bot = this.getInstanceByChatId(chatId);
+        if (!bot) {
+          TelegramService.queueMsg("Unknown channel. This chat is not linked to any bot.", String(chatId));
+          return;
+        }
+        TelegramService.queueMsgPriority(await bot.telegramHandler.getFitUpdateMessage(), bot.telegramChatId);
       } catch (err) {
         TelegramService.queueMsg(`Failed to get update: ${err instanceof Error ? err.message : String(err)}`, String(chatId));
       }
@@ -2010,7 +2064,7 @@ class CombinationBot {
           TelegramService.queueMsg(
             disabling
               ? `Partial take profit disabled for ${inst.symbol}.`
-              : `${status} for ${inst.symbol}.${inst.currActivePosition ? " Recalculated for open position." : ""}`,
+              : `${inst.symbol}\n${status}${inst.currActivePosition ? "\nRecalculated for open position." : ""}`,
             inst.telegramChatId
           );
         }
@@ -2045,7 +2099,7 @@ class CombinationBot {
       TelegramService.queueMsgPriority(
         disabling
           ? `Partial take profit disabled for ${inst.symbol}.`
-          : `${inst.formatPartialTakeProfitStatus()} for ${inst.symbol}.`,
+          : `${inst.symbol}\n${inst.formatPartialTakeProfitStatus()}`,
         this.generalChatId
       );
     });
@@ -2072,12 +2126,12 @@ class CombinationBot {
         return;
       }
       apply(inst);
-      TelegramService.queueMsgPriority(`${inst.formatBadEntryStatus()} for ${inst.symbol}.`, this.generalChatId);
+      TelegramService.queueMsgPriority(`${inst.symbol}\n${inst.formatBadEntryStatus()}`, this.generalChatId);
     };
 
     const notifyRocStatus = (inst: CombBotInstance): void => {
       if (inst.telegramChatId) {
-        TelegramService.queueMsg(`${inst.formatBadEntryStatus()} for ${inst.symbol}.`, inst.telegramChatId);
+        TelegramService.queueMsg(`${inst.symbol}\n${inst.formatBadEntryStatus()}`, inst.telegramChatId);
       }
     };
 
@@ -2231,7 +2285,7 @@ class CombinationBot {
       const applyToInstance = (inst: CombBotInstance): void => {
         inst.applyBadEntryMinUnrealizedPnlPercent(percent);
         if (inst.telegramChatId) {
-          TelegramService.queueMsg(`${inst.formatBadEntryStatus()} for ${inst.symbol}.`, inst.telegramChatId);
+          TelegramService.queueMsg(`${inst.symbol}\n${inst.formatBadEntryStatus()}`, inst.telegramChatId);
         }
       };
 
@@ -2256,7 +2310,7 @@ class CombinationBot {
         return;
       }
       applyToInstance(inst);
-      TelegramService.queueMsgPriority(`${inst.formatBadEntryStatus()} for ${inst.symbol}.`, this.generalChatId);
+      TelegramService.queueMsgPriority(`${inst.symbol}\n${inst.formatBadEntryStatus()}`, this.generalChatId);
     });
 
     const applyEntryFilterToTarget = (
@@ -2267,7 +2321,7 @@ class CombinationBot {
       const notify = (inst: CombBotInstance): void => {
         apply(inst);
         if (inst.telegramChatId) {
-          TelegramService.queueMsg(`${inst.formatBadEntryStatus()} for ${inst.symbol}.`, inst.telegramChatId);
+          TelegramService.queueMsg(`${inst.symbol}\n${inst.formatBadEntryStatus()}`, inst.telegramChatId);
         }
       };
       if (target.toLowerCase() === "all") {
@@ -2284,7 +2338,7 @@ class CombinationBot {
         return;
       }
       notify(inst);
-      TelegramService.queueMsgPriority(`${inst.formatBadEntryStatus()} for ${inst.symbol}.`, this.generalChatId);
+      TelegramService.queueMsgPriority(`${inst.symbol}\n${inst.formatBadEntryStatus()}`, this.generalChatId);
     };
 
     TelegramService.appendTgCmdHandler("set_sr_range_filter", async (ctx) => {

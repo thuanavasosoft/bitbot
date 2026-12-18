@@ -83,10 +83,10 @@ class CombOptimizationLoop {
           `[COMB] optimizeLiveParams symbol=${this.bot.symbol} keepPositionOnReopt positionId=${activePosition.id} side=${activePosition.side} tempTrailMult=${this.bot.temporaryTrailMultiplier}`
         );
         this.bot.queueMsg(
-          `⏱️ [${toIso(triggerTs)}] Optimization update due — position kept open.\n` +
-          `Position ID: ${activePosition.id} (${activePosition.side})\n` +
-          `Current trail multiplier locked as temp: ${this.bot.temporaryTrailMultiplier}\n` +
-          `The new trail multiplier will be used on the next position.`
+          `⏱️ [${toIso(triggerTs)}] Reoptimization due — position kept open (prevent close on reopt is ON).\n` +
+          `Position ID: ${activePosition.id} (${activePosition.side})${activePosition.marginMode === "virtual" || this.bot.justManuallyClosedBy ? " — already closed on the exchange, still followed virtually" : ""}\n` +
+          `This position keeps trail multiplier ×${this.bot.temporaryTrailMultiplier} until it closes.\n` +
+          `The newly optimized multiplier starts with the next position.`
         );
       } else if (this.bot.isClosingPosition) {
         console.log(`[COMB] optimizeLiveParams symbol=${this.bot.symbol} close skipped: lock held by another close path`);
@@ -97,7 +97,7 @@ class CombOptimizationLoop {
         this.bot.isClosingPosition = true;
         console.log(`[COMB] optimizeLiveParams symbol=${this.bot.symbol} closingPositionBeforeReoptimize positionId=${activePosition.id} side=${activePosition.side}`);
         this.bot.queueMsg(
-          `⏱️ [${toIso(triggerTs)}] Optimization update due - closing open position before re-optimizing.\n` +
+          `⏱️ [${toIso(triggerTs)}] Reoptimization due — closing the open position first (prevent close on reopt is OFF).\n` +
           `Position ID: ${activePosition.id} (${activePosition.side})`
         );
         let triggerPrice: number | undefined;
@@ -151,8 +151,8 @@ class CombOptimizationLoop {
         deferToNextPosition
           ? `✅ Optimization updated\n` +
             `Trailing ATR Length: ${this.bot.trailingAtrLength} (fixed)\n` +
-            `Trailing Multiplier: ${this.bot.trailingStopMultiplier} (next position)\n` +
-            `Current position keeps temp multiplier: ${this.bot.temporaryTrailMultiplier}\n` +
+            `Trailing Multiplier: ${this.bot.trailingStopMultiplier} (from the next position)\n` +
+            `Open position keeps ×${this.bot.temporaryTrailMultiplier} until it closes (prevent close on reopt)\n` +
             `Next optimization: ${toIso(nextOptimizationMs)}`
           : `✅ Optimization updated\n` +
             `Trailing ATR Length: ${this.bot.trailingAtrLength} (fixed)\n` +

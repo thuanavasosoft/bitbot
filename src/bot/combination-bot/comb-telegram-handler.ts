@@ -8,6 +8,8 @@ import { EEventBusEventType } from "@/utils/event-bus.util";
 import type CombBotInstance from "./comb-bot-instance";
 import { formatDurationAsHoursMinutes, getCombNextOptimizationRemainingMs } from "./comb-utils";
 import { formatCombJustManuallyClosedIndicator } from "./comb-candle-watcher";
+import { calc_UnrealizedPnl } from "@/utils/maths.util";
+import { exitReasonText, fmtMinutes, fmtSignedPct } from "./comb-msg-format";
 
 function toIso(ms: number): string {
   return new Date(ms).toISOString();
@@ -79,7 +81,7 @@ Trail multiplier bounds: ${this.bot.trailMultiplierBounds.min} - ${this.bot.trai
 Current trail multiplier: ${this.bot.currTrailMultiplier}
 Last optimized: ${this.bot.lastOptimizationAtMs > 0 ? toIso(this.bot.lastOptimizationAtMs + 1000) : "N/A"}
 Next reoptimization in: ${formatDurationAsHoursMinutes(Math.floor(getCombNextOptimizationRemainingMs(this.bot.lastOptimizationAtMs, this.bot.updateIntervalMinutes, nowMs) / 1000))}
-Prevent reopt close: ${this.bot.preventReoptClose ? "on" : "off"}${this.bot.temporaryTrailMultiplier != null ? `\nTemporary trail multiplier: ${this.bot.temporaryTrailMultiplier}` : ""}${this.bot.virtualTrailMultiplier != null ? `\nVirtual trail multiplier: ${this.bot.virtualTrailMultiplier}` : ""}
+${this.bot.formatPreventReoptStatus()}${this.bot.temporaryTrailMultiplier != null ? `\nTemporary trail multiplier: ${this.bot.temporaryTrailMultiplier}` : ""}${this.bot.virtualTrailMultiplier != null ? `\nVirtual trail multiplier: ${this.bot.virtualTrailMultiplier}` : ""}
 
 === DETAILS ===
 ${await this.getFullUpdateDetailsMsg()}${this.bot.justManuallyClosedBy ? "\n" + formatCombJustManuallyClosedIndicator(this.bot.justManuallyClosedBy, this.bot.lastNetPnl) : ""}
@@ -98,6 +100,73 @@ Slippage accumulation: ${this.bot.slippageAccumulation} pip(s)
 Number of trades: ${this.bot.numberOfTrades}
 Average slippage: ~${new BigNumber(avgSlippage).gt(0) ? "🟥" : "🟩"} ${avgSlippage} pip(s)
 `;
+  }
+
+  /** Compact status (/fit_update): the few lines that matter right now. */
+  async getFitUpdateMessage(): Promise<string> {
+    const b = this.bot;
+    const money = (v: number) =>
+      `${v >= 0 ? "🟩 +" : "🟥 "}${v.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+    const lines: string[] = [];
+    const pos = b.currActivePosition;
+
+    if (b.isStopped) {
+      lines.push(`⛔ ${b.symbol} · stopped: ${b.stopReason ?? "unknown"}`);
+    } else if (b.isPausedByCommand) {
+      lines.push(`⏸️ ${b.symbol} · paused`);
+    } else if (!pos) {
+      const trig = (v: number | null) => (v != null ? v.toLocaleString("en-US", { maximumFractionDigits: b.pricePrecision }) : "n/a");
+      lines.push(`⏳ ${b.symbol} · waiting for a breakout`);
+      lines.push(`Long above ${trig(b.longTrigger)} · short below ${trig(b.shortTrigger)}`);
+    } else if (b.justManuallyClosedBy || pos.marginMode === "virtual") {
+      const noOrder = b.justManuallyClosedBy === "skip_virtual_open" || b.justManuallyClosedBy === "minority_prevention";
+      const how = noOrder
+          ? `no exchange order (${exitReasonText(b.justManuallyClosedBy)})`
+          : `exchange closed by ${exitReasonText(b.justManuallyClosedBy === "close_pos" ? "close_command" : b.justManuallyClosedBy)}${b.lastNetPnl != null ? ` (${money(b.lastNetPnl)} USDT)` : ""}`;
+      const trail = b.trailingStopTargets && b.trailingStopTargets.side === pos.side ? b.trailingStopTargets.bufferedLevel.toFixed(b.pricePrecision) : "pending";
+      lines.push(`👻 ${b.symbol} ${pos.side.toUpperCase()} · ${how}`);
+      lines.push(`Following the breakout virtually until trail ${trail}; no new entry before that`);
+    } else {
+      const ltp = await ExchangeService.getLTPPrice(b.symbol).catch(() => NaN);
+      const held = b.lastEntryTime > 0 ? fmtMinutes(Math.max(1, Math.round((Date.now() - b.lastEntryTime) / 60_000))) : "?";
+      const rom = Number.isFinite(ltp) ? b.romFromEntry(ltp) : null;
+      const upnl = Number.isFinite(ltp) ? calc_UnrealizedPnl(pos, ltp) : null;
+      lines.push(`📈 ${b.symbol} ${pos.side.toUpperCase()} · held ${held}`);
+      lines.push(
+        `Entry ${b.positionEntryPrice(pos)} · now ${Number.isFinite(ltp) ? ltp : "n/a"}` +
+          (rom != null ? ` · ROM ${fmtSignedPct(rom)}` : "") +
+          (upnl != null ? ` · ${money(upnl)} USDT` : ""),
+      );
+      const trail = b.trailingStopTargets && b.trailingStopTargets.side === pos.side ? b.trailingStopTargets.bufferedLevel.toFixed(b.pricePrecision) : null;
+      const stops = [
+        b.currStopLossPrice != null ? `SL ${b.currStopLossPrice}` : null,
+        trail ? `trail ${trail}${b.formatExpectedPnl(Number(trail))}` : null,
+        b.trailCutTightened ? "✂️ trail cut ON" : null,
+      ].filter(Boolean);
+      if (stops.length) lines.push(stops.join(" · "));
+      const filters = b.formatEntryFilterLiveStatus();
+      if (filters) lines.push(filters.replace(/^Entry filters: /, "Filters: "));
+      const extras = [
+        b.isScaleInEnabled() ? b.formatScaleInStatus(true) : "",
+        b.isPartialTakeProfitEnabled() ? b.formatPartialTakeProfitStatus(undefined, true) : "",
+      ].filter(Boolean);
+      if (extras.length) lines.push(extras.join("\n"));
+    }
+
+    const reoptIn = formatDurationAsHoursMinutes(
+      Math.floor(getCombNextOptimizationRemainingMs(b.lastOptimizationAtMs, b.updateIntervalMinutes, Date.now()) / 1000),
+    );
+    const mult =
+      b.temporaryTrailMultiplier != null && pos
+        ? `×${b.temporaryTrailMultiplier} (kept; next ×${b.trailingStopMultiplier})`
+        : `×${b.getEffectiveTrailMultiplier()}`;
+    lines.push(`Trail ${mult} · reopt in ${reoptIn} · keep on reopt ${b.preventReoptClose ? "ON" : "OFF"}`);
+    const last = b.getLastTradeMetrics().netPnl;
+    lines.push(
+      `PnL ${money(b.totalActualCalculatedProfit)} USDT · ${b.numberOfTrades} trades` +
+        (typeof last === "number" && Number.isFinite(last) ? ` · last ${money(last)}` : ""),
+    );
+    return lines.join("\n");
   }
 
   async handlePnlGraph(ctx: { text?: string }): Promise<void> {

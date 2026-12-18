@@ -353,6 +353,8 @@ Optimization duration: ${(finishedOptimizationDate.getTime() - startOptimization
     slippage?: number,
     timeDiffMs?: number,
     closedPositionId?: number,
+    /** When set, the message adds a summary of the position's path (filters, scale-in, partial TP). */
+    exitReason?: string,
   ): Promise<number> {
     if (this.bot.isPnlRecorded) {
       const msg = `⚠️ [${this.bot.symbol}] Duplicate PnL recording blocked for position ${closedPositionId ?? "N/A"} — PnL was already recorded by a concurrent close trigger. Only the first close counts.`;
@@ -456,8 +458,9 @@ Optimization duration: ${(finishedOptimizationDate.getTime() - startOptimization
       netPnl: roundedNet,
     });
 
+    const journey = exitReason ? this.bot.formatPositionJourney(exitReason) : "";
     const msg = `
-🏁 PnL Information
+🏁 PnL Information${journey ? `\n${journey}\n--` : ""}
 Total calculated PnL: ${this.bot.totalActualCalculatedProfit >= 0 ? "🟩" : "🟥"} ${this.bot.totalActualCalculatedProfit.toFixed(4)}
 --
 ${closedPositionId ? `Closed position id: ${closedPositionId}\n` : ""}${feeAwareLine}
