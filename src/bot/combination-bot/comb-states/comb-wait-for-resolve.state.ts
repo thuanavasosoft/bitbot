@@ -772,13 +772,18 @@ class CombWaitForResolveState {
     this._applyVirtualTrail(position, atrValue, closesWindow);
   }
 
-  /** /virt_tm: same trail formula with the lower multiplier. No arming, no ratchet. */
+  /**
+   * /virt_tm: same trail formula with the lower multiplier. No arming, no ratchet.
+   * Static (default): once placed, the stop stays put. Dynamic: recomputed every update.
+   */
   private _applyVirtualTrail(position: IPosition, atrValue: number, closesWindow: number[]): void {
     const multiplier = this.bot.virtualTrailMultiplier;
     if (multiplier == null || !(multiplier > 0)) {
       this.bot.virtualTrailStop = undefined;
       return;
     }
+    const existing = this.bot.virtualTrailStop;
+    if (!this.bot.virtualTrailDynamic && existing && existing.side === position.side) return;
     const rawLevel = this._stopForMultiplier(position.side, multiplier, atrValue, closesWindow);
     this.bot.virtualTrailStop = rawLevel == null ? undefined : {
       side: position.side,
@@ -791,7 +796,8 @@ class CombWaitForResolveState {
     this.bot.trailingStopTargets = undefined;
     this.bot.trailRecentCandleStops = undefined;
     this.bot.trailExtremeValidAfterOpenMs = undefined;
-    this.bot.virtualTrailStop = undefined;
+    // A static virtual stop is fixed at setup and does not depend on the current ATR.
+    if (this.bot.virtualTrailDynamic) this.bot.virtualTrailStop = undefined;
   }
 
   /**

@@ -216,6 +216,7 @@ class CombWaitForSignalState {
           const breakoutLevel = posDir === "long" ? this.bot.currentResistance : this.bot.currentSupport;
           this.bot.beginTrailCut(breakoutLevel);
           this.bot.virtualTrailMultiplier = undefined;
+          this.bot.virtualTrailDynamic = false;
           this.bot.updateCurrStopLossFromPosition();
           this.bot.updateCurrTakeProfitFromPosition();
           this.bot.beginPartialCycle(position.avgPrice);

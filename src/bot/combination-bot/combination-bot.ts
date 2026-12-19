@@ -779,7 +779,7 @@ class CombinationBot {
         `Next reoptimization in: ${formatDurationAsHoursMinutes(Math.floor(getCombNextOptimizationRemainingMs(inst.lastOptimizationAtMs, inst.updateIntervalMinutes, nowMs) / 1000))}`
       );
       lines.push(
-        `Prevent reopt close: ${inst.preventReoptClose ? "on" : "off"}${inst.temporaryTrailMultiplier != null ? ` | Active temp trail: ${inst.temporaryTrailMultiplier}` : ""}${inst.virtualTrailMultiplier != null ? ` | Virtual trail: ${inst.virtualTrailMultiplier}` : ""}`
+        `Prevent reopt close: ${inst.preventReoptClose ? "on" : "off"}${inst.temporaryTrailMultiplier != null ? ` | Active temp trail: ${inst.temporaryTrailMultiplier}` : ""}${inst.virtualTrailMultiplier != null ? ` | Virtual trail: ${inst.virtualTrailMultiplier} (${inst.virtualTrailDynamic ? "dynamic" : "static"})` : ""}`
       );
       lines.push(``)
       lines.push(`>>> Runtime Details <<<`)
@@ -928,7 +928,7 @@ class CombinationBot {
         para,
         "/close_pos all|{SYMBOL} — Close position(s) \n(e.g. /close_pos all or /close_pos BTCUSDT).",
         para,
-        "/virt_tm all|{SYMBOL} {num} — Virtual trail with multiplier {num} (must be lower than the current one). Crossing it closes the position virtually. The trailing stop still clears the state \n(e.g. /virt_tm all 5). 0 removes it. Cleared when position closes.",
+        "/virt_tm all|{SYMBOL} {num} [dynamic] — Virtual trail with multiplier {num} (must be lower than the current one). Static by default: placed once at the setup price and does not follow price. Add 'dynamic' to make it trail. Crossing it closes the position virtually. The trailing stop still clears the state \n(e.g. /virt_tm all 5, /virt_tm all 5 dynamic). 0 removes it. Cleared when position closes.",
         para,
         "/prevent_reopt_close all|{SYMBOL} [off?] — Keep an open position when reoptimization is due. The current trail multiplier is locked as a temp value until that position closes, and the new multiplier is used on the next position. off disables it.",
         para,
@@ -997,7 +997,7 @@ class CombinationBot {
       para,
       "/close_pos — Close the active position for this bot instance (instance keeps running).",
       para,
-      "/virt_tm {num} — Virtual trail with multiplier {num} (must be lower than the current one). Crossing it closes the position virtually. The trailing stop still clears the state \n(e.g. /virt_tm 5). 0 removes it. Cleared when position closes.",
+      "/virt_tm {num} [dynamic] — Virtual trail with multiplier {num} (must be lower than the current one). Static by default: placed once at the setup price and does not follow price. Add 'dynamic' to make it trail. Crossing it closes the position virtually. The trailing stop still clears the state \n(e.g. /virt_tm 5, /virt_tm 5 dynamic). 0 removes it. Cleared when position closes.",
       para,
       "/prevent_reopt_close [off?] — Keep the open position when reoptimization is due. The current trail multiplier stays as a temp value until the position closes. The new multiplier is used on the next position. off disables it.",
       para,
@@ -1489,13 +1489,22 @@ class CombinationBot {
         const value = Number(raw);
         return Number.isFinite(value) && value >= 0 ? value : null;
       };
+      // Static unless explicitly "dynamic". null = unknown mode word.
+      const parseDynamic = (raw: string | undefined): boolean | null => {
+        if (raw == null) return false;
+        const m = raw.toLowerCase();
+        if (m === "dynamic" || m === "dyn") return true;
+        if (m === "static") return false;
+        return null;
+      };
 
       if (this.isGeneralChat(chatId)) {
         const target = parts[1];
         const value = parts[2] != null ? parseValue(parts[2]) : null;
-        if (!target || value == null) {
+        const dynamic = parseDynamic(parts[3]);
+        if (!target || value == null || dynamic == null) {
           TelegramService.queueMsgPriority(
-            "Usage: /virt_tm all {num} or /virt_tm {SYMBOL} {num} (e.g. /virt_tm all 5). {num} must be lower than the current trail multiplier. 0 removes it.",
+            "Usage: /virt_tm all {num} [dynamic] or /virt_tm {SYMBOL} {num} [dynamic] (e.g. /virt_tm all 5). {num} must be lower than the current trail multiplier. Static by default (stays at the setup price); add 'dynamic' to make it follow price. 0 removes it.",
             this.generalChatId
           );
           return;
@@ -1513,7 +1522,7 @@ class CombinationBot {
           }
           const lines: string[] = [];
           for (const inst of targets) {
-            const res = await inst.applyVirtualTrailFromTelegram(value);
+            const res = await inst.applyVirtualTrailFromTelegram(value, dynamic);
             lines.push(`${res.ok ? "✅" : "❌"} ${inst.symbol}: ${res.msg.split("\n")[0]}`);
           }
           TelegramService.queueMsgPriority(lines.join("\n"), this.generalChatId);
@@ -1527,7 +1536,7 @@ class CombinationBot {
           );
           return;
         }
-        const res = await inst.applyVirtualTrailFromTelegram(value);
+        const res = await inst.applyVirtualTrailFromTelegram(value, dynamic);
         TelegramService.queueMsgPriority(`${res.ok ? "✅" : "❌"} ${inst.symbol}: ${res.msg}`, this.generalChatId);
         return;
       }
@@ -1538,15 +1547,18 @@ class CombinationBot {
         return;
       }
       const value = parts[1] != null ? parseValue(parts[1]) : null;
-      if (value == null) {
-        const cur = bot.virtualTrailMultiplier != null ? `${bot.virtualTrailMultiplier}` : "off";
+      const dynamic = parseDynamic(parts[2]);
+      if (value == null || dynamic == null) {
+        const cur = bot.virtualTrailMultiplier != null
+          ? `${bot.virtualTrailMultiplier} (${bot.virtualTrailDynamic ? "dynamic" : "static"})`
+          : "off";
         TelegramService.queueMsg(
-          `Usage: /virt_tm {num} (e.g. /virt_tm 5). {num} must be lower than the current trail multiplier (${bot.getEffectiveTrailMultiplier()}). 0 removes it. Current: ${cur}.`,
+          `Usage: /virt_tm {num} [dynamic] (e.g. /virt_tm 5). {num} must be lower than the current trail multiplier (${bot.getEffectiveTrailMultiplier()}). Static by default (stays at the setup price); add 'dynamic' to make it follow price. 0 removes it. Current: ${cur}.`,
           bot.telegramChatId
         );
         return;
       }
-      await bot.applyVirtualTrailFromTelegram(value);
+      await bot.applyVirtualTrailFromTelegram(value, dynamic);
     });
 
     TelegramService.appendTgCmdHandler("prevent_reopt_close", async (ctx) => {

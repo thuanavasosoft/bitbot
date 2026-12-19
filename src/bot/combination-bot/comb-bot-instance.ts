@@ -230,7 +230,12 @@ class CombBotInstance {
    * and is what clears the preserved state. Cleared when the position is finalized.
    */
   virtualTrailMultiplier?: number;
-  /** Stop computed from virtualTrailMultiplier on each trailing update. */
+  /**
+   * /virt_tm mode. false (default) = static: the stop is computed once at setup and stays there.
+   * true = dynamic: recomputed on each trailing update, so it follows price.
+   */
+  virtualTrailDynamic = false;
+  /** Stop from virtualTrailMultiplier: frozen at setup when static, refreshed each trailing update when dynamic. */
   virtualTrailStop?: { side: TPositionSide; rawLevel: number; bufferedLevel: number };
   /**
    * Max unrealized loss as % of margin / ROM (from env or /set_sl). Undefined or 0 = disabled.
@@ -1753,15 +1758,17 @@ class CombBotInstance {
     const stop = this.virtualTrailStop;
     const price = stop != null ? formatEnUsNumber(stop.bufferedLevel, this.pricePrecision) : "pending";
     const expected = stop != null ? this.formatExpectedPnl(stop.bufferedLevel) : "";
-    return `Virtual trail (x${this.virtualTrailMultiplier}): ${price}${expected}`;
+    const mode = this.virtualTrailDynamic ? "dynamic" : "static";
+    return `Virtual trail (x${this.virtualTrailMultiplier}, ${mode}): ${price}${expected}`;
   }
 
   /**
    * /virt_tm: set a virtual trail multiplier below the current one. 0 removes it.
+   * Static (default): the stop is placed once now and does not follow price. dynamic=true: it trails.
    * A cross of the virtual stop closes the exchange position virtually (state stays preserved
    * until the natural trail is hit). Returns the message also sent to the instance channel.
    */
-  async applyVirtualTrailFromTelegram(value: number): Promise<{ ok: boolean; msg: string }> {
+  async applyVirtualTrailFromTelegram(value: number, dynamic = false): Promise<{ ok: boolean; msg: string }> {
     const reply = (ok: boolean, msg: string) => {
       this.queueMsg(msg);
       return { ok, msg };
@@ -1772,6 +1779,8 @@ class CombBotInstance {
     if (value === 0) {
       if (this.virtualTrailMultiplier == null) return reply(false, `No virtual trail multiplier set for ${this.symbol}.`);
       this.virtualTrailMultiplier = undefined;
+      this.virtualTrailDynamic = false;
+      this.virtualTrailDynamic = false;
       this.virtualTrailStop = undefined;
       await this.combCandleWatcher.refreshChart();
       return reply(true, `Virtual trail multiplier removed for ${this.symbol}.`);
@@ -1793,21 +1802,28 @@ class CombBotInstance {
     }
 
     const prevMult = this.virtualTrailMultiplier;
+    const prevDynamic = this.virtualTrailDynamic;
+    const prevStop = this.virtualTrailStop;
     this.virtualTrailMultiplier = value;
+    this.virtualTrailDynamic = dynamic;
+    // Drop the old stop so a static one is placed fresh from the current trail.
+    this.virtualTrailStop = undefined;
     await this.waitForResolveState.refreshTrailingStopLevels();
 
     const position = this.currActivePosition;
-    const stop = this.virtualTrailStop;
+    const stop = this.virtualTrailStop as CombBotInstance["virtualTrailStop"];
     if (position && stop && stop.side === position.side) {
       const ltp = await getLtpOrMarkPrice(this.symbol);
       const alreadyCrossed = position.side === "long" ? ltp <= stop.bufferedLevel : ltp >= stop.bufferedLevel;
       if (alreadyCrossed) {
         this.virtualTrailMultiplier = prevMult;
+        this.virtualTrailDynamic = prevDynamic;
+        this.virtualTrailStop = prevStop;
         await this.waitForResolveState.refreshTrailingStopLevels();
         const fd = this.pricePrecision;
         return reply(
           false,
-          `Cannot set /virt_tm ${value} for ${this.symbol}: LTP (${formatEnUsNumber(ltp, fd)}) is already past the virtual stop (${formatEnUsNumber(stop.bufferedLevel, fd)}). Not doing anything.`
+          `Cannot set /virt_tm ${value}${dynamic ? " dynamic" : ""} for ${this.symbol}: LTP (${formatEnUsNumber(ltp, fd)}) is already past the virtual stop (${formatEnUsNumber(stop.bufferedLevel, fd)}). Not doing anything.`
         );
       }
     }
@@ -1816,7 +1832,8 @@ class CombBotInstance {
     const status = this.formatVirtualTrailStatus() ?? "";
     return reply(
       true,
-      `Virtual trail multiplier set to ${value} for ${this.symbol} (current trail multiplier ${currMult}).\n${status}\n` +
+      `Virtual trail multiplier set to ${value} (${dynamic ? "dynamic" : "static"}) for ${this.symbol} (current trail multiplier ${currMult}).\n${status}\n` +
+      (dynamic ? `It follows price like the trailing stop.\n` : `It stays at this price and does not follow price. Use /virt_tm ${value} dynamic to make it trail.\n`) +
       `Crossing it closes the position virtually. The trailing stop keeps running and clears the state. Removed when the position closes.`
     );
   }
@@ -2131,6 +2148,7 @@ class CombBotInstance {
       this.virtualCloseNetPnl = undefined;
       this.temporaryTrailMultiplier = undefined;
       this.virtualTrailMultiplier = undefined;
+      this.virtualTrailDynamic = false;
       this.virtualTrailStop = undefined;
       this.isPnlRecorded = false;
       this.currStopLossPrice = undefined;
@@ -2220,6 +2238,7 @@ class CombBotInstance {
     this.beginPartialCycle(entryAvgPrice);
     this.resetBadEntryTracking();
     this.virtualTrailMultiplier = undefined;
+    this.virtualTrailDynamic = false;
     this.lastEntryTime = entryMs;
     this.numberOfTrades++;
 
