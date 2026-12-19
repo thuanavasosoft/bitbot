@@ -12,7 +12,8 @@ export function formatToolsRcTag(now: Date = new Date()): string {
 /**
  * Build a trail-multiplier optimization run body from a live CombBotInstance.
  * Passes the instance optimization-loop origin so reoptimizations land on the live grid.
- * Does not include reoptDelay* fields (live preventReoptClose is unrelated).
+ * Sends closePositionOnReopt = !preventReoptClose, so the run keeps positions open through
+ * reoptimizations exactly when the live bot does. Partial TP and scale-in are sent when enabled.
  */
 export function buildToolsRcRunRequest(
   inst: CombBotInstance,
@@ -52,6 +53,7 @@ export function buildToolsRcRunRequest(
     signalParams: { N: signalN },
     triggerBufferPercentage: inst.triggerBufferPercentage,
     tag: formatToolsRcTag(now),
+    closePositionOnReopt: !inst.preventReoptClose,
   };
 
   if (inst.optimizationLoopStartTimeMs != null && inst.optimizationLoopStartTimeMs > 0) {
@@ -114,6 +116,19 @@ export function buildToolsRcRunRequest(
     if (inst.badEntryMinUnrealizedPnlPercent != null && Number.isFinite(inst.badEntryMinUnrealizedPnlPercent)) {
       body.badEntryMinUnrealizedPnlPercent = inst.badEntryMinUnrealizedPnlPercent;
     }
+  }
+
+  if (inst.isPartialTakeProfitEnabled()) {
+    body.partialUpnlTpAmountPercent = inst.partialTpAmountPercent;
+    body.partialTpSrRangePercent = inst.partialTpSrRangePercent;
+    body.partialTpRocThreshold = inst.partialTpRocThreshold;
+    body.partialTpReaddRomPercent = inst.partialTpReaddRomPercent;
+    body.partialTpRepeatCycle = inst.partialTpRepeatCycle;
+  }
+
+  if (inst.isScaleInEnabled()) {
+    body.scaleInMinUnrealizedPnlPercent = inst.scaleInMinUnrealizedPnlPercent;
+    body.scaleInMarginPercent = inst.scaleInMarginPercent;
   }
 
   if (inst.isTrailCutEnabled() && inst.trailCutPercent != null) {

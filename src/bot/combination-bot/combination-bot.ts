@@ -797,6 +797,8 @@ class CombinationBot {
       }
       lines.push(inst.formatMarginStopLossStatus());
       lines.push(inst.formatHardTakeProfitStatus());
+      lines.push(inst.formatPartialTakeProfitStatus());
+      lines.push(inst.formatScaleInStatus());
       lines.push(inst.formatTrailCutStatus());
       lines.push(
         inst.formatBadEntryStatus()

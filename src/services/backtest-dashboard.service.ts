@@ -27,6 +27,14 @@ export type TrailMultiplierOptimizationRunCreateBody = {
   partialTpMinUpnlPercent?: number;
   partialTpLookbackK?: number;
   partialUpnlTpAmountPercent?: number;
+  partialTpSrRangePercent?: number;
+  partialTpRocThreshold?: number;
+  partialTpReaddRomPercent?: number;
+  partialTpRepeatCycle?: boolean;
+  scaleInMinUnrealizedPnlPercent?: number;
+  scaleInMarginPercent?: number;
+  /** false = keep the open position through a scheduled reoptimization (live PREVENT_REOPT_CLOSE). */
+  closePositionOnReopt?: boolean;
   stopLossPercentage?: number;
   takeProfitPercentage?: number;
   badEntryLongROCHighThreshold?: number;
@@ -41,6 +49,9 @@ export type TrailMultiplierOptimizationRunCreateBody = {
     shortLowMinThreshold?: number;
     minPercent?: number;
     maxPercent?: number;
+    rocBetween?: boolean;
+    stdDevMinPercent?: number;
+    stdDevMaxPercent?: number;
     minUnrealizedPnlPercent?: number;
     requireConsolidation?: boolean;
     mfePullbackPercent?: number;
