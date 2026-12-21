@@ -10,12 +10,15 @@ import BigNumber from "bignumber.js";
 import CombBotInstance from "./comb-bot-instance";
 import { formatDurationAsHoursMinutes, getCombNextOptimizationRemainingMs } from "./comb-utils";
 import type { CombInstanceConfig, CombState, CombInstanceEvent, CombTradeMarginMode, IClosePositionMsgToCopyTrader, IOpenPositionMsgToCopyTrader, TrailCutMode } from "./comb-types";
-import { parseCombBadEntryFiltersJson } from "./comb-bad-entry-filters";
+import { parseCombBadEntryFiltersJson, parseCombBadEntryFiltersStrict } from "./comb-bad-entry-filters";
 // import CombMsgBrokerService from "./comb-services/comb-msg-broker.service";
 // import CombWsServerService, { ILeverageMap, IWSMessage, IWSWelcomeMessage } from "./comb-services/comb-ws-server.service";
 import { formatCombJustManuallyClosedIndicator } from "./comb-candle-watcher";
 import { buildToolsRcRunRequest, formatToolsRcTag } from "./comb-tools-rc";
 import BacktestDashboardService from "@/services/backtest-dashboard.service";
+
+const ENTRY_FILTERS_EXAMPLE =
+  '[{"action":"virtual_close","longHighMinThreshold":0.003,"shortLowMinThreshold":0.003,"minUnrealizedPnlPercent":5,"requireConsolidation":false}]';
 
 function toIso(ms: number): string {
   return new Date(ms).toISOString();
@@ -946,21 +949,8 @@ class CombinationBot {
         para,
         "/set_partial_tp all|{SYMBOL} {amount} {sr_pct} {roc_pct} {readd_rom} [repeat|once] — Scale out {amount}% when live SR range and ROC hit, then re-add that slice when ROM from original entry falls to {readd_rom}% \n(e.g. /set_partial_tp all 50 1.2 0.6 20 repeat). roc_pct is percent (0.6 = 0.6%). off = disabled.",
         para,
-        "/set_roc_filter all|{SYMBOL} {long_max} {short_max} — Too-strong ROC \n(e.g. /set_roc_filter all 0.6 0.6). 0 = unset that side's max.",
-        para,
-        "/set_roc_min_filter all|{SYMBOL} {long_min} {short_min} — Too-weak ROC \n(e.g. /set_roc_min_filter all 0.3 0.3). Match when rocHigh < min (long) or |rocLow| < min (short). 0 = unset that side's min.",
-        para,
-        "/set_roc_filter all|{SYMBOL} {long_min} {long_max} {short_min} {short_max} — Both min and max on the same filter \n(e.g. /set_roc_filter all 0.3 0.6 0.3 0.6).",
-        para,
-        "/set_sr_range_filter all|{SYMBOL} {min|off} {max|off} — Entry filter SR range % of support \n(e.g. /set_sr_range_filter all 0.5 2). off = unset that bound.",
-        para,
-        "/set_bad_entry_min_pnl all|{SYMBOL} {percent|off} — Virtual close only when candle-close uPnL (% of margin) is above this \n(e.g. /set_bad_entry_min_pnl all 10). off = skip the PnL gate. 0 means only when uPnL is positive.",
-        para,
-        "/set_mfe_pullback all|{SYMBOL} {percent} — Close when close uPnL ≤ MFE × percent/100. MFE uses candle high/low from 1m after entry. 100 = close as soon as gates pass. 0 = wait until close uPnL retraces to 0.",
-        para,
-        "/set_entry_filter_action all|{SYMBOL} virtual_close|skip_virtual_open — skip_virtual_open does not open on the exchange.",
-        para,
-        "/set_entry_filter_consolidation all|{SYMBOL} on|off — Require consolidation after breakout before a virtual close.",
+        "/set_entry_filters all|{SYMBOL} {json|off} — Replace all entry filters. Same JSON array as BAD_ENTRY_FILTERS in the env; ROC is a fraction (0.003 = 0.3%). off = remove all. Without JSON it shows the current filters as JSON. Not saved to the env. \n" +
+          `(e.g. /set_entry_filters BTCUSDT ${ENTRY_FILTERS_EXAMPLE})`,
         para,
         "/update_trail_cut {SYMBOL|ALL} {lock|cut} {percent} {min_mfe_pct} {stall_minutes} {max_roc_close_pct}",
         "lock = lock extreme, cut = shrink the trail multiplier. percent is 0–100. The close is always virtual.",
@@ -2118,349 +2108,65 @@ class CombinationBot {
       );
     });
 
-    const rocFilterUsage =
-      "Usage: /set_roc_filter all {long_max} {short_max} (too strong) or /set_roc_filter all {long_min} {long_max} {short_min} {short_max}. /set_roc_min_filter all {long_min} {short_min} sets too-weak only. 0 unsets that bound.";
-
-    const applyRocFilterToTarget = (
-      target: string,
-      apply: (inst: CombBotInstance) => void,
-      allMessage: string,
-    ): void => {
-      if (target.toLowerCase() === "all") {
-        TelegramService.queueMsgPriority(allMessage, this.generalChatId);
-        for (const inst of this.instances) apply(inst);
+    TelegramService.appendTgCmdHandler("set_entry_filters", async (ctx) => {
+      const chatId = ctx.chat?.id;
+      if (chatId === undefined) return;
+      if (!this.isGeneralChat(chatId)) {
+        TelegramService.queueMsgPriority("Use /set_entry_filters in the general channel.", String(chatId));
         return;
       }
-      const inst = this.instances.find((i) => i.symbol.toUpperCase() === target.toUpperCase());
-      if (!inst) {
+
+      // The JSON may contain spaces and newlines, so only split off the command and the target.
+      const [, target, rawFilters] = (ctx.text || "").trim().match(/^\S+(?:\s+(\S+))?(?:\s+([\s\S]+))?$/) ?? [];
+      if (!target) {
+        TelegramService.queueMsgPriority(
+          "Usage: /set_entry_filters all|{SYMBOL} {json|off}. Replaces all entry filters. Without JSON it shows the current ones.\n" +
+            `e.g. /set_entry_filters BTCUSDT ${ENTRY_FILTERS_EXAMPLE}`,
+          this.generalChatId
+        );
+        return;
+      }
+
+      const targets =
+        target.toLowerCase() === "all"
+          ? this.instances
+          : this.instances.filter((i) => i.symbol.toUpperCase() === target.toUpperCase());
+      if (!targets.length) {
         TelegramService.queueMsgPriority(
           `Unknown symbol: ${target}. Available: ${this.instances.map((i) => i.symbol).join(", ")}`,
           this.generalChatId
         );
         return;
       }
-      apply(inst);
-      TelegramService.queueMsgPriority(`${inst.symbol}\n${inst.formatBadEntryStatus()}`, this.generalChatId);
-    };
 
-    const notifyRocStatus = (inst: CombBotInstance): void => {
-      if (inst.telegramChatId) {
-        TelegramService.queueMsg(`${inst.symbol}\n${inst.formatBadEntryStatus()}`, inst.telegramChatId);
-      }
-    };
-
-    const parseNonNegativePct = (raw: string): number | null => {
-      const n = Number(raw);
-      return Number.isFinite(n) && n >= 0 ? n : null;
-    };
-
-    const rocMinBelowMax = (minPct: number, maxPct: number): boolean => {
-      if (!(minPct > 0) || !(maxPct > 0)) return true;
-      return minPct < maxPct;
-    };
-
-    TelegramService.appendTgCmdHandler("set_roc_filter", async (ctx) => {
-      const chatId = ctx.chat?.id;
-      if (chatId === undefined) return;
-      const parts = (ctx.text || "").trim().split(/\s+/).filter(Boolean);
-
-      if (!this.isGeneralChat(chatId)) {
-        TelegramService.queueMsgPriority("Use /set_roc_filter in the general channel.", String(chatId));
-        return;
-      }
-
-      const target = parts[1];
-      const a = parts[2];
-      const b = parts[3];
-      const c = parts[4];
-      const d = parts[5];
-      if (!target || a === undefined || b === undefined || (c !== undefined) !== (d !== undefined)) {
-        TelegramService.queueMsgPriority(rocFilterUsage, this.generalChatId);
-        return;
-      }
-
-      if (c !== undefined && d !== undefined) {
-        const longMin = parseNonNegativePct(a);
-        const longMax = parseNonNegativePct(b);
-        const shortMin = parseNonNegativePct(c);
-        const shortMax = parseNonNegativePct(d);
-        if (longMin == null || longMax == null || shortMin == null || shortMax == null) {
-          TelegramService.queueMsgPriority("ROC min/max values must be non-negative numbers.", this.generalChatId);
-          return;
-        }
-        if (!rocMinBelowMax(longMin, longMax) || !rocMinBelowMax(shortMin, shortMax)) {
-          TelegramService.queueMsgPriority("ROC min must be below ROC max on each side.", this.generalChatId);
-          return;
-        }
-        applyRocFilterToTarget(
-          target,
-          (inst) => {
-            inst.applyBadEntryRocMinFilter(longMin, shortMin);
-            inst.applyBadEntryRocFilter(longMax, shortMax);
-            notifyRocStatus(inst);
-          },
-          `Setting ROC min/max (long ${longMin}%–${longMax}%, short ${shortMin}%–${shortMax}%) on all instances (${this.instances.map((i) => i.symbol).join(", ")}).`,
-        );
-        return;
-      }
-
-      const longMax = parseNonNegativePct(a);
-      const shortMax = parseNonNegativePct(b);
-      if (longMax == null || shortMax == null) {
-        TelegramService.queueMsgPriority("Both long_max and short_max must be non-negative numbers.", this.generalChatId);
-        return;
-      }
-      applyRocFilterToTarget(
-        target,
-        (inst) => {
-          inst.applyBadEntryRocFilter(longMax, shortMax);
-          notifyRocStatus(inst);
-        },
-        longMax === 0 && shortMax === 0
-          ? `ROC max filter unset on all instances (${this.instances.map((i) => i.symbol).join(", ")}).`
-          : `Setting ROC max filter (long ${longMax}%, short ${shortMax}%) on all instances (${this.instances.map((i) => i.symbol).join(", ")}).`,
-      );
-    });
-
-    TelegramService.appendTgCmdHandler("set_roc_min_filter", async (ctx) => {
-      const chatId = ctx.chat?.id;
-      if (chatId === undefined) return;
-      const parts = (ctx.text || "").trim().split(/\s+/).filter(Boolean);
-
-      if (!this.isGeneralChat(chatId)) {
-        TelegramService.queueMsgPriority("Use /set_roc_min_filter in the general channel.", String(chatId));
-        return;
-      }
-
-      const target = parts[1];
-      const longStr = parts[2];
-      const shortStr = parts[3];
-      if (!target || longStr === undefined || shortStr === undefined) {
-        TelegramService.queueMsgPriority(
-          "Usage: /set_roc_min_filter all {long_min} {short_min} or /set_roc_min_filter {SYMBOL} {long_min} {short_min} (e.g. /set_roc_min_filter all 0.3 0.3). 0 = unset that side's min.",
+      if (rawFilters === undefined) {
+        TelegramService.queueMsgLongPriority(
+          targets.map((inst) => `${inst.symbol}\n${JSON.stringify(inst.badEntryFilters)}`).join("\n\n"),
           this.generalChatId
         );
         return;
       }
-      const longMin = parseNonNegativePct(longStr);
-      const shortMin = parseNonNegativePct(shortStr);
-      if (longMin == null || shortMin == null) {
-        TelegramService.queueMsgPriority("Both long_min and short_min must be non-negative numbers.", this.generalChatId);
-        return;
-      }
-      applyRocFilterToTarget(
-        target,
-        (inst) => {
-          const filter = inst.badEntryFilters[0];
-          const longMaxPct = filter?.longHighThreshold != null ? filter.longHighThreshold * 100 : 0;
-          const shortMaxPct = filter?.shortLowThreshold != null ? Math.abs(filter.shortLowThreshold) * 100 : 0;
-          if (!rocMinBelowMax(longMin, longMaxPct) || !rocMinBelowMax(shortMin, shortMaxPct)) {
-            TelegramService.queueMsgPriority(
-              `ROC min must be below ROC max for ${inst.symbol}.`,
-              this.generalChatId
-            );
-            return;
-          }
-          inst.applyBadEntryRocMinFilter(longMin, shortMin);
-          notifyRocStatus(inst);
-        },
-        longMin === 0 && shortMin === 0
-          ? `ROC min filter unset on all instances (${this.instances.map((i) => i.symbol).join(", ")}).`
-          : `Setting ROC min filter (long ${longMin}%, short ${shortMin}%) on all instances (${this.instances.map((i) => i.symbol).join(", ")}).`,
+
+      const { filters, errors } = parseCombBadEntryFiltersStrict(
+        rawFilters.trim().toLowerCase() === "off" ? "[]" : rawFilters
       );
-    });
-
-    TelegramService.appendTgCmdHandler("set_bad_entry_min_pnl", async (ctx) => {
-      const chatId = ctx.chat?.id;
-      if (chatId === undefined) return;
-      const parts = (ctx.text || "").trim().split(/\s+/).filter(Boolean);
-      const usage =
-        "Usage: /set_bad_entry_min_pnl all {percent|off} or /set_bad_entry_min_pnl {SYMBOL} {percent|off} (e.g. /set_bad_entry_min_pnl all 10). off = consolidation alone. 0 means only when uPnL is positive. Negatives are allowed.";
-
-      if (!this.isGeneralChat(chatId)) {
-        TelegramService.queueMsgPriority("Use /set_bad_entry_min_pnl in the general channel.", String(chatId));
+      if (errors.length) {
+        TelegramService.queueMsgLongPriority(
+          `❌ Entry filters not changed:\n- ${errors.join("\n- ")}`,
+          this.generalChatId
+        );
         return;
       }
 
-      const target = parts[1];
-      const valueRaw = parts[2];
-      if (!target || valueRaw === undefined) {
-        TelegramService.queueMsgPriority(usage, this.generalChatId);
-        return;
-      }
-
-      const turningOff = valueRaw.toLowerCase() === "off";
-      const percent = turningOff ? undefined : Number(valueRaw);
-      if (!turningOff && (percent == null || !Number.isFinite(percent))) {
-        TelegramService.queueMsgPriority(usage, this.generalChatId);
-        return;
-      }
-
-      const applyToInstance = (inst: CombBotInstance): void => {
-        inst.applyBadEntryMinUnrealizedPnlPercent(percent);
+      for (const inst of targets) {
+        inst.setBadEntryFilters(filters);
         if (inst.telegramChatId) {
           TelegramService.queueMsg(`${inst.symbol}\n${inst.formatBadEntryStatus()}`, inst.telegramChatId);
         }
-      };
-
-      if (target.toLowerCase() === "all") {
-        const symbolsStr = this.instances.map((i) => i.symbol).join(", ");
-        TelegramService.queueMsgPriority(
-          turningOff
-            ? `Bad-entry min uPnL off on all instances (${symbolsStr}). Consolidation alone can close.`
-            : `Setting bad-entry min uPnL to >${percent}% of margin on all instances (${symbolsStr}).`,
-          this.generalChatId
-        );
-        for (const inst of this.instances) applyToInstance(inst);
-        return;
       }
-
-      const inst = this.instances.find((i) => i.symbol.toUpperCase() === target.toUpperCase());
-      if (!inst) {
-        TelegramService.queueMsgPriority(
-          `Unknown symbol: ${target}. Available: ${this.instances.map((i) => i.symbol).join(", ")}`,
-          this.generalChatId
-        );
-        return;
-      }
-      applyToInstance(inst);
-      TelegramService.queueMsgPriority(`${inst.symbol}\n${inst.formatBadEntryStatus()}`, this.generalChatId);
-    });
-
-    const applyEntryFilterToTarget = (
-      target: string,
-      apply: (inst: CombBotInstance) => void,
-      allMessage: string,
-    ): void => {
-      const notify = (inst: CombBotInstance): void => {
-        apply(inst);
-        if (inst.telegramChatId) {
-          TelegramService.queueMsg(`${inst.symbol}\n${inst.formatBadEntryStatus()}`, inst.telegramChatId);
-        }
-      };
-      if (target.toLowerCase() === "all") {
-        TelegramService.queueMsgPriority(allMessage, this.generalChatId);
-        for (const inst of this.instances) notify(inst);
-        return;
-      }
-      const inst = this.instances.find((i) => i.symbol.toUpperCase() === target.toUpperCase());
-      if (!inst) {
-        TelegramService.queueMsgPriority(
-          `Unknown symbol: ${target}. Available: ${this.instances.map((i) => i.symbol).join(", ")}`,
-          this.generalChatId
-        );
-        return;
-      }
-      notify(inst);
-      TelegramService.queueMsgPriority(`${inst.symbol}\n${inst.formatBadEntryStatus()}`, this.generalChatId);
-    };
-
-    TelegramService.appendTgCmdHandler("set_sr_range_filter", async (ctx) => {
-      const chatId = ctx.chat?.id;
-      if (chatId === undefined) return;
-      const parts = (ctx.text || "").trim().split(/\s+/).filter(Boolean);
-      const usage =
-        "Usage: /set_sr_range_filter all|{SYMBOL} {min|off} {max|off} (e.g. /set_sr_range_filter all 0.5 2).";
-      if (!this.isGeneralChat(chatId)) {
-        TelegramService.queueMsgPriority("Use /set_sr_range_filter in the general channel.", String(chatId));
-        return;
-      }
-      const target = parts[1];
-      const minRaw = parts[2];
-      const maxRaw = parts[3];
-      if (!target || minRaw === undefined || maxRaw === undefined) {
-        TelegramService.queueMsgPriority(usage, this.generalChatId);
-        return;
-      }
-      const parseBound = (raw: string): number | undefined | "invalid" => {
-        if (raw.toLowerCase() === "off") return undefined;
-        const n = Number(raw);
-        if (!Number.isFinite(n) || n < 0) return "invalid";
-        return n;
-      };
-      const minPercent = parseBound(minRaw);
-      const maxPercent = parseBound(maxRaw);
-      if (minPercent === "invalid" || maxPercent === "invalid") {
-        TelegramService.queueMsgPriority(usage, this.generalChatId);
-        return;
-      }
-      if (minPercent != null && maxPercent != null && maxPercent < minPercent) {
-        TelegramService.queueMsgPriority("max SR range must be ≥ min SR range.", this.generalChatId);
-        return;
-      }
-      applyEntryFilterToTarget(
-        target,
-        (inst) => inst.applyBadEntrySrRangeFilter(minPercent, maxPercent),
-        `Setting SR range filter (min ${minPercent ?? "off"}, max ${maxPercent ?? "off"}) on all instances.`,
-      );
-    });
-
-    TelegramService.appendTgCmdHandler("set_mfe_pullback", async (ctx) => {
-      const chatId = ctx.chat?.id;
-      if (chatId === undefined) return;
-      const parts = (ctx.text || "").trim().split(/\s+/).filter(Boolean);
-      const usage = "Usage: /set_mfe_pullback all|{SYMBOL} {percent} (0–100).";
-      if (!this.isGeneralChat(chatId)) {
-        TelegramService.queueMsgPriority("Use /set_mfe_pullback in the general channel.", String(chatId));
-        return;
-      }
-      const target = parts[1];
-      const percent = Number(parts[2]);
-      if (!target || parts[2] === undefined || !Number.isFinite(percent) || percent < 0 || percent > 100) {
-        TelegramService.queueMsgPriority(usage, this.generalChatId);
-        return;
-      }
-      applyEntryFilterToTarget(
-        target,
-        (inst) => inst.applyBadEntryMfePullbackPercent(percent),
-        `Setting MFE pullback to ${percent}% on all instances.`,
-      );
-    });
-
-    TelegramService.appendTgCmdHandler("set_entry_filter_action", async (ctx) => {
-      const chatId = ctx.chat?.id;
-      if (chatId === undefined) return;
-      const parts = (ctx.text || "").trim().split(/\s+/).filter(Boolean);
-      const usage = "Usage: /set_entry_filter_action all|{SYMBOL} virtual_close|skip_virtual_open";
-      if (!this.isGeneralChat(chatId)) {
-        TelegramService.queueMsgPriority("Use /set_entry_filter_action in the general channel.", String(chatId));
-        return;
-      }
-      const target = parts[1];
-      const actionRaw = parts[2]?.trim().toLowerCase();
-      if (
-        !target ||
-        (actionRaw !== "virtual_close" && actionRaw !== "skip_virtual_open")
-      ) {
-        TelegramService.queueMsgPriority(usage, this.generalChatId);
-        return;
-      }
-      applyEntryFilterToTarget(
-        target,
-        (inst) => inst.applyBadEntryAction(actionRaw),
-        `Setting entry filter action to ${actionRaw} on all instances.`,
-      );
-    });
-
-    TelegramService.appendTgCmdHandler("set_entry_filter_consolidation", async (ctx) => {
-      const chatId = ctx.chat?.id;
-      if (chatId === undefined) return;
-      const parts = (ctx.text || "").trim().split(/\s+/).filter(Boolean);
-      const usage = "Usage: /set_entry_filter_consolidation all|{SYMBOL} on|off";
-      if (!this.isGeneralChat(chatId)) {
-        TelegramService.queueMsgPriority("Use /set_entry_filter_consolidation in the general channel.", String(chatId));
-        return;
-      }
-      const target = parts[1];
-      const flag = parts[2]?.trim().toLowerCase();
-      if (!target || (flag !== "on" && flag !== "off")) {
-        TelegramService.queueMsgPriority(usage, this.generalChatId);
-        return;
-      }
-      applyEntryFilterToTarget(
-        target,
-        (inst) => inst.applyBadEntryRequireConsolidation(flag === "on"),
-        `Setting entry-filter consolidation ${flag} on all instances.`,
+      TelegramService.queueMsgLongPriority(
+        targets.map((inst) => `${inst.symbol}\n${inst.formatBadEntryStatus()}`).join("\n\n"),
+        this.generalChatId
       );
     });
 

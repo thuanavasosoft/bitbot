@@ -7,13 +7,10 @@ import { randomUUID } from "crypto";
 import type { CombState, CombInstanceConfig, CombPnlHistoryPoint, CombInstanceEvent, JustManuallyClosedBy, CombClosedExitReason, CombSignalResult, CombTradeMarginMode, TrailCutMode } from "./comb-types";
 import {
   type CombBadEntryFilter,
-  type CombBadEntryFilterAction,
   badEntryMfePullbackFraction,
-  ensureWorkingFilter,
   entrySrRangePercent,
   filterVirtualCloseGatePasses,
   matchingBadEntryFilters,
-  pruneEmptyFilters,
   resolveCombBadEntryFilters,
 } from "./comb-bad-entry-filters";
 import {
@@ -832,6 +829,9 @@ class CombBotInstance {
       (i) => this.badEntryFilters[i].action === "virtual_close",
     );
     if (!matches.length) return "Entry filters: none match this entry (no quick profit, it rides the trail)";
+    if (!this.isBadEntrySignal) {
+      return `Entry filters: ${fmtFilterRefs(matches)} match this entry but were set after it (they apply from the next trade)`;
+    }
     const armed = this.badEntryArmedFilterIdx.length
       ? `armed: ${fmtFilterRefs(this.badEntryArmedFilterIdx)}`
       : "not armed yet";
@@ -1666,77 +1666,15 @@ class CombBotInstance {
   }
 
   /**
-   * Set bad-entry ROC max (too strong). Inputs are percents (e.g. 0.6 = 0.6%), stored as fractions.
-   * 0 or invalid disables that side's max.
+   * Replace all entry filters. Which trades quick profit may close is decided at entry (isBadEntrySignal),
+   * so an open position that matched no filter then is left alone. One that did follows the new list.
    */
-  applyBadEntryRocFilter(longPct: number, shortPct: number): void {
-    const filter = ensureWorkingFilter(this.badEntryFilters);
-    filter.longHighThreshold = Number.isFinite(longPct) && longPct > 0 ? longPct / 100 : undefined;
-    filter.shortLowThreshold = Number.isFinite(shortPct) && shortPct > 0 ? shortPct / 100 : undefined;
-    this.badEntryFilters = pruneEmptyFilters(this.badEntryFilters);
-    this.syncBadEntryLegacyFields();
-  }
-
-  /**
-   * Set bad-entry ROC min (too weak). Inputs are percents (e.g. 0.3 = 0.3%), stored as fractions.
-   * Match when rocHigh < min (long) or |rocLow| < min (short). 0 or invalid disables that side's min.
-   */
-  applyBadEntryRocMinFilter(longPct: number, shortPct: number): void {
-    const filter = ensureWorkingFilter(this.badEntryFilters);
-    filter.longHighMinThreshold = Number.isFinite(longPct) && longPct > 0 ? longPct / 100 : undefined;
-    filter.shortLowMinThreshold = Number.isFinite(shortPct) && shortPct > 0 ? shortPct / 100 : undefined;
-    this.badEntryFilters = pruneEmptyFilters(this.badEntryFilters);
-    this.syncBadEntryLegacyFields();
-  }
-
-  applyBadEntrySrRangeFilter(minSRPct: number | undefined, maxSRPct: number | undefined): void {
-    const filter = ensureWorkingFilter(this.badEntryFilters);
-    filter.minSRPct = minSRPct != null && Number.isFinite(minSRPct) ? minSRPct : undefined;
-    filter.maxSRPct = maxSRPct != null && Number.isFinite(maxSRPct) ? maxSRPct : undefined;
-    this.badEntryFilters = pruneEmptyFilters(this.badEntryFilters);
-    this.syncBadEntryLegacyFields();
-  }
-
-  /**
-   * Min candle-close uPnL (% of margin) required before a bad-entry close.
-   * Undefined, or a non-finite value, turns the filter off. 0 and negatives stay as thresholds.
-   */
-  applyBadEntryMinUnrealizedPnlPercent(percent: number | undefined): void {
-    for (const filter of this.badEntryFilters) {
-      if (filter.action !== "virtual_close") continue;
-      if (percent == null || !Number.isFinite(percent)) {
-        delete filter.minUnrealizedPnlPercent;
-      } else {
-        filter.minUnrealizedPnlPercent = percent;
-      }
-    }
-    this.syncBadEntryLegacyFields();
-  }
-
-  applyBadEntryMfePullbackPercent(percent: number | undefined): void {
-    for (const filter of this.badEntryFilters) {
-      if (filter.action !== "virtual_close") continue;
-      if (percent == null || !Number.isFinite(percent)) {
-        delete filter.mfePullbackPercent;
-      } else {
-        filter.mfePullbackPercent = Math.min(100, Math.max(0, percent));
-      }
-    }
-    this.syncBadEntryLegacyFields();
-  }
-
-  applyBadEntryRequireConsolidation(required: boolean): void {
-    for (const filter of this.badEntryFilters) {
-      if (filter.action !== "virtual_close") continue;
-      filter.requireConsolidation = required;
-    }
-    this.syncBadEntryLegacyFields();
-  }
-
-  applyBadEntryAction(action: CombBadEntryFilterAction): void {
-    for (const filter of this.badEntryFilters) {
-      filter.action = action;
-    }
+  setBadEntryFilters(filters: CombBadEntryFilter[]): void {
+    this.badEntryFilters = filters.map((filter) => ({ ...filter }));
+    // Armed state holds indices and pullbacks of the old list.
+    this.badEntryCloseArmed = false;
+    this.badEntryArmedPullbackFracs = [];
+    this.badEntryArmedFilterIdx = [];
     this.syncBadEntryLegacyFields();
   }
 

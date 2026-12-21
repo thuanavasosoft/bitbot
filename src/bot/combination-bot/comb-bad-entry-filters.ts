@@ -253,13 +253,97 @@ export function parseCombBadEntryFiltersJson(raw: string | undefined): CombBadEn
   }
 }
 
-export function ensureWorkingFilter(filters: CombBadEntryFilter[]): CombBadEntryFilter {
-  if (filters.length > 0) return filters[0];
-  const created: CombBadEntryFilter = { kind: "combined", action: "virtual_close", requireConsolidation: true };
-  filters.push(created);
-  return created;
-}
+const FILTER_NUMBER_KEYS = [
+  "longHighThreshold",
+  "longHighMinThreshold",
+  "shortLowThreshold",
+  "shortLowMinThreshold",
+  "minSRPct",
+  "maxSRPct",
+  "minPercent",
+  "maxPercent",
+  "stdDevMinPercent",
+  "stdDevMaxPercent",
+  "minUnrealizedPnlPercent",
+  "mfePullbackPercent",
+];
+const FILTER_ROC_KEYS = ["longHighThreshold", "longHighMinThreshold", "shortLowThreshold", "shortLowMinThreshold"];
+const FILTER_BOOLEAN_KEYS = ["rocBetween", "requireConsolidation"];
+/** ROC is a fraction (0.003 = 0.3%). At or above this it was almost surely typed as a percent. */
+const MAX_ROC_FRACTION = 0.1;
 
-export function pruneEmptyFilters(filters: CombBadEntryFilter[]): CombBadEntryFilter[] {
-  return filters.filter(filterHasThresholds);
+/**
+ * Strict parse for /set_entry_filters. Same JSON as COMB_BOT_N_BAD_ENTRY_FILTERS, but every problem is
+ * reported instead of dropped, because the result replaces the filters of a live symbol. [] is valid (no filters).
+ */
+export function parseCombBadEntryFiltersStrict(
+  raw: string,
+): { filters: CombBadEntryFilter[]; errors: string[] } {
+  const fail = (...errors: string[]) => ({ filters: [], errors });
+  let parsed: unknown;
+  try {
+    // Phone keyboards turn " into curly quotes.
+    parsed = JSON.parse(raw.replace(/[\u201C\u201D\u201E\u201F]/g, '"'));
+  } catch (error) {
+    return fail(`Invalid JSON: ${error instanceof Error ? error.message : String(error)}`);
+  }
+  if (!Array.isArray(parsed)) return fail("Expected a JSON array: [{...}, {...}]");
+
+  const errors: string[] = [];
+  const normalized = parsed.map((item: unknown, i) => {
+    const err = (msg: string) => errors.push(`#${i + 1}: ${msg}`);
+    if (!item || typeof item !== "object" || Array.isArray(item)) {
+      err("must be an object");
+      return item;
+    }
+    const rec = { ...(item as Record<string, unknown>) };
+    if (rec.action !== "virtual_close" && rec.action !== "skip_virtual_open") {
+      err("action must be virtual_close or skip_virtual_open");
+    }
+    for (const [key, value] of Object.entries(rec)) {
+      if (key === "kind" || key === "action") continue;
+      if (FILTER_NUMBER_KEYS.includes(key)) {
+        if (typeof value !== "number" || !Number.isFinite(value)) err(`${key} must be a number`);
+      } else if (FILTER_BOOLEAN_KEYS.includes(key)) {
+        if (typeof value !== "boolean") err(`${key} must be true or false`);
+      } else {
+        err(`unknown field ${key}`);
+      }
+    }
+    // Short ROC may be written with its natural sign (-0.003); the matcher wants the magnitude.
+    for (const key of ["shortLowThreshold", "shortLowMinThreshold"]) {
+      const value = rec[key];
+      if (typeof value === "number") rec[key] = Math.abs(value);
+    }
+    for (const key of FILTER_ROC_KEYS) {
+      const value = rec[key];
+      if (typeof value === "number" && value >= MAX_ROC_FRACTION) {
+        err(`${key}=${value} means ${value * 100}%. ROC is a fraction: 0.3% is 0.003`);
+      }
+    }
+    for (const key of FILTER_NUMBER_KEYS) {
+      const value = rec[key];
+      if (key !== "minUnrealizedPnlPercent" && typeof value === "number" && value < 0) err(`${key} must be ≥ 0`);
+    }
+    if (typeof rec.mfePullbackPercent === "number" && rec.mfePullbackPercent > 100) {
+      err("mfePullbackPercent must be 0–100");
+    }
+    const checkRange = (minKey: string, maxKey: string, zeroMaxIsUnset = false) => {
+      const min = rec[minKey];
+      const max = rec[maxKey];
+      if (typeof min !== "number" || typeof max !== "number" || (zeroMaxIsUnset && max === 0)) return;
+      if (min >= max) err(`${minKey} must be below ${maxKey}`);
+    };
+    checkRange("longHighMinThreshold", "longHighThreshold", true);
+    checkRange("shortLowMinThreshold", "shortLowThreshold", true);
+    checkRange("minSRPct", "maxSRPct");
+    checkRange("minPercent", "maxPercent");
+    checkRange("stdDevMinPercent", "stdDevMaxPercent");
+    if (!filterHasThresholds((parseCombBadEntryFiltersJson(JSON.stringify([rec])) ?? [])[0] ?? { action: "virtual_close" })) {
+      err("needs at least one ROC, SR range or stdDev threshold");
+    }
+    return rec;
+  });
+  if (errors.length) return fail(...errors);
+  return { filters: parseCombBadEntryFiltersJson(JSON.stringify(normalized)) ?? [], errors: [] };
 }
