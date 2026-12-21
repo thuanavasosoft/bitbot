@@ -846,6 +846,27 @@ class CombBotInstance {
     return this.pnlPercentOfMargin(pos.side, this.positionEntryPrice(pos), price);
   }
 
+  /** Display only: PnL if the position closed at market now (exit slipped 0.1%, minus entry + exit taker fees). */
+  estimateNetPnlAt(price: number): number | null {
+    const pos = this.currActivePosition;
+    if (!pos || !Number.isFinite(price)) return null;
+    const exitPrice = this.srRocSlipFill(pos.side, price, true);
+    const fees = this.estimateRoundTripFees(pos.avgPrice, exitPrice, pos.size);
+    return new BigNumber(calc_UnrealizedPnl(pos, exitPrice)).minus(fees).toNumber();
+  }
+
+  /** Display only: `romFromEntry` after exit slippage and both taker fees. Rules must keep reading the gross ROM. */
+  netRomFromEntry(price: number): number | null {
+    const pos = this.currActivePosition;
+    if (!pos || !Number.isFinite(price)) return null;
+    const entryPrice = this.positionEntryPrice(pos);
+    const exitPrice = this.srRocSlipFill(pos.side, price, true);
+    const rom = this.pnlPercentOfMargin(pos.side, entryPrice, exitPrice);
+    if (rom == null) return null;
+    const feeRom = ((entryPrice + exitPrice) / entryPrice) * CombBotInstance.DASHBOARD_FEE_RATE * this.leverage * 100;
+    return rom - feeRom;
+  }
+
   formatPreventReoptStatus(): string {
     return describePreventReoptClose({
       enabled: this.preventReoptClose,

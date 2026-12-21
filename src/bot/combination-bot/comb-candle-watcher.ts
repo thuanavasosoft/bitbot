@@ -7,7 +7,6 @@ import BigNumber from "bignumber.js";
 import { ICandleInfo } from "@/services/exchange-service/exchange-type";
 import type CombBotInstance from "./comb-bot-instance";
 import type { JustManuallyClosedBy } from "./comb-types";
-import { calc_UnrealizedPnl } from "@/utils/maths.util";
 import moment from "moment";
 
 /** Delay in ms after the minute mark before running each candle watcher iteration (e.g. 500 => 00:01:00.500). */
@@ -366,12 +365,13 @@ class CombCandleWatcher {
       const badEntryMsg = filterLive ? `\n${filterLive}` : "";
 
       const currLtpPrice = await ExchangeService.getLTPPrice(this.bot.symbol);
-      const currPnl = !!this.bot.currActivePosition ? calc_UnrealizedPnl(this.bot.currActivePosition, currLtpPrice) : 0;
+      const currPnl = this.bot.estimateNetPnlAt(currLtpPrice) ?? 0;
       const romNow =
         this.bot.currActivePosition && !this.bot.justManuallyClosedBy ? this.bot.romFromEntry(currLtpPrice) : null;
+      const netRomNow = romNow != null ? this.bot.netRomFromEntry(currLtpPrice) : null;
       const romMsg =
-        romNow != null
-          ? `\nROM from entry: ${romNow > 0 ? "+" : ""}${romNow.toFixed(2)}% (what SL, filters, partial TP and scale-in read)`
+        romNow != null && netRomNow != null
+          ? `\nROM from entry: ${netRomNow > 0 ? "+" : ""}${netRomNow.toFixed(2)}% net (after fees + slippage) | ${romNow > 0 ? "+" : ""}${romNow.toFixed(2)}% gross (what SL and filters read)`
           : "";
       const pnlIndicator = currPnl >= 0 ? "🟩" : "🟥";
       const liqMsg = formatCombLiquidationLine(this.bot.currActivePosition, this.bot.pricePrecision);
@@ -386,7 +386,7 @@ class CombCandleWatcher {
       const srRangeVal = srRangePct != null ? `${srRangePct.toFixed(3)}%` : "N/A";
 
       this.bot.queueMsg(
-        `ℹ️ Curr LTP Price: ${currLtpPrice.toLocaleString(undefined, { maximumFractionDigits: this.bot.pricePrecision })} ${!!this.bot.currActivePosition ? `(${pnlIndicator} ${currPnl.toFixed(2)} USDT)` : ""}\n` +
+        `ℹ️ Curr LTP Price: ${currLtpPrice.toLocaleString(undefined, { maximumFractionDigits: this.bot.pricePrecision })} ${!!this.bot.currActivePosition ? `(${pnlIndicator} ${currPnl.toFixed(2)} USDT net)` : ""}\n` +
         `Now (UTC): ${moment(now).utc().format("YYYY-MM-DD HH:mm")}\n` +
         `ROC High: ${rocHighVal} | ROC Low: ${rocLowVal}\n` +
         `StdDev: ${stdDevVal} | NormATR: ${normAtrVal}${consolidationMsg}\n` +
