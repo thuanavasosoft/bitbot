@@ -1983,9 +1983,6 @@ class CombBotInstance {
         console.log(
           `[COMB] finalizeClosedPosition: position ${closedPosition.id} already recorded (via ${closedVia}). Skipping duplicate PnL/slippage/history.`
         );
-        this.onGeneralInfoMessage?.(
-          `has cleared its position due to ${exitReasonDisplay}. The instance can enter a new position again.`
-        );
       }
       const activePosition = _options?.activePosition ?? this.currActivePosition;
       const positionSide = activePosition?.side ?? closedPosition.side;
@@ -2033,15 +2030,18 @@ class CombBotInstance {
         const restoredFlat = activePosition.marginMode === "virtual" && this.virtualCloseNetPnl == null && !skippedOpen;
         const deltaLines =
           naturalPnl != null && !restoredFlat
-            ? `\n${pnlSignIcon(virtualPnl)} Booked (closed earlier): ${virtualPnl.toFixed(4)} USDT` +
+            ? `\n${pnlSignIcon(virtualPnl)} Booked (${skippedOpen ? "entry skipped" : "closed earlier"}): ${virtualPnl.toFixed(4)} USDT` +
               `\n${pnlSignIcon(naturalPnl)} If held to ${exitReasonDisplay} @ ${naturalMark}: ${naturalPnl.toFixed(4)} USDT (est. after fees + slippage)` +
-              `\n${pnlSignIcon(virtualPnl - naturalPnl)} Early close gained: ${(virtualPnl - naturalPnl).toFixed(4)} USDT`
+              `\n${pnlSignIcon(virtualPnl - naturalPnl)} Delta (booked − held): ${(virtualPnl - naturalPnl).toFixed(4)} USDT`
             : "";
         if (naturalPnl != null) {
           console.log(
             `[COMB] finalizeClosedPosition virtual vs natural symbol=${this.symbol} positionId=${closedPosition.id} virtualPnl=${virtualPnl.toFixed(4)} naturalPnl=${naturalPnl.toFixed(4)} delta=${(virtualPnl - naturalPnl).toFixed(4)} naturalMark=${naturalMark}`
           );
         }
+        this.onGeneralInfoMessage?.(
+          `has cleared its position due to ${exitReasonDisplay}. The instance can enter a new position again.${deltaLines}`
+        );
         this.queueMsg(
           `🔁 ${this.symbol}: breakout tracking ended by ${exitReasonDisplay}. The bot can enter again.\n` +
             (restoredFlat
