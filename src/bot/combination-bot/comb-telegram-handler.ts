@@ -118,7 +118,7 @@ Average slippage: ~${new BigNumber(avgSlippage).gt(0) ? "🟥" : "🟩"} ${avgSl
       lines.push(`⏳ ${b.symbol} · waiting for a breakout`);
       lines.push(`Long above ${trig(b.longTrigger)} · short below ${trig(b.shortTrigger)}`);
     } else if (b.justManuallyClosedBy || pos.marginMode === "virtual") {
-      const noOrder = b.justManuallyClosedBy === "skip_virtual_open" || b.justManuallyClosedBy === "minority_prevention";
+      const noOrder = b.justManuallyClosedBy === "skip_virtual_open" || b.justManuallyClosedBy === "minority_prevention" || b.justManuallyClosedBy === "restored_virtual";
       const how = noOrder
           ? `no exchange order (${exitReasonText(b.justManuallyClosedBy)})`
           : `exchange closed by ${exitReasonText(b.justManuallyClosedBy === "close_pos" ? "close_command" : b.justManuallyClosedBy)}${b.lastNetPnl != null ? ` (${money(b.lastNetPnl)} USDT)` : ""}`;

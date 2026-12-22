@@ -241,6 +241,36 @@ type RefPnlPoint = {
   posCandleTrackers?: PosCandleTracker[];
 };
 
+/**
+ * State of the position still open when the run ends, taken just before the "end" close.
+ * Bitbot restores its position from this after a restart. It does not affect any fill or PnL.
+ */
+export type OpenPositionSnapshot = {
+  side: Side;
+  entryPrice: number;
+  /** Open time of the entry candle. */
+  entryMs: number;
+  entrySignal: SignalResult | null;
+  /** Raw support/resistance level broken at entry. */
+  breakoutLevel: number | null;
+  trailingStop: number | null;
+  virtualOpenSkipped: boolean;
+  /** Set when the virtual book already left this position. */
+  virtualExitReason?: "stop_loss" | "take_profit" | "bad_signal" | "trail_cut" | "liquidation";
+  virtualExitFillPrice?: number;
+  virtualExitTimestampMs?: number;
+  badEntryCloseArmed: boolean;
+  badEntryMfePercent: number | null;
+  badEntryArmedPullbackFracs: number[];
+  partialReaddArmed: boolean;
+  partialCycleDidPartial: boolean;
+  scaleInDone: boolean;
+  scaleInFillPrice?: number;
+  trailTightened: boolean;
+  trailCutStop: number | null;
+  trailCutArmedFromAdverse: boolean;
+};
+
 export interface PosCandleTracker {
   signal: SignalResult;
   closePnl: number;
@@ -329,6 +359,7 @@ function createReferenceBreakoutExitTrailingAtrEngine(
   closeAtEnd: (lastCandle: Candle) => void;
   getStoppedReason: () => EquityThresholdReason | null;
   hasOpenPosition: () => boolean;
+  getOpenPositionSnapshot: () => OpenPositionSnapshot | null;
   getOpenUnrealizedPnlPercent: (markPrice: number) => number | null;
   getState: () => {
     numberOfTrades: number;
@@ -2143,6 +2174,35 @@ function createReferenceBreakoutExitTrailingAtrEngine(
     closeAtEnd,
     getStoppedReason: () => stoppedReason,
     hasOpenPosition: () => current_position != null,
+    getOpenPositionSnapshot: (): OpenPositionSnapshot | null => {
+      if (!current_position) return null;
+      return {
+        side: current_position.side,
+        entryPrice: current_position.entryPrice,
+        entryMs: current_position.entryMs,
+        entrySignal: lastEntrySignal,
+        breakoutLevel,
+        trailingStop,
+        virtualOpenSkipped: current_position.virtualOpenSkipped === true,
+        ...(current_position.virtualExitReason != null
+          ? {
+              virtualExitReason: current_position.virtualExitReason,
+              virtualExitFillPrice: current_position.bufferedVirtualExitPrice,
+              virtualExitTimestampMs: current_position.virtualExitTimestampMs,
+            }
+          : {}),
+        badEntryCloseArmed,
+        badEntryMfePercent,
+        badEntryArmedPullbackFracs: [...badEntryArmedPullbackFracs],
+        partialReaddArmed,
+        partialCycleDidPartial,
+        scaleInDone: scaleIn != null,
+        ...(scaleIn ? { scaleInFillPrice: scaleIn.fillPrice } : {}),
+        trailTightened,
+        trailCutStop: virtualTrailStop,
+        trailCutArmedFromAdverse,
+      };
+    },
     getOpenUnrealizedPnlPercent: (markPrice: number) => {
       if (!current_position) return null;
       return _pnlPercentOfMargin(current_position.side, current_position.entryPrice, markPrice);
@@ -2159,6 +2219,8 @@ function runBacktestWithTrace(
   perBarVirtualReturns: number[];
   nextCursorMs: number;
   reoptDeferred: boolean;
+  /** Position closed only because the run ended. Null when the run ended flat. */
+  openPositionAtEnd: OpenPositionSnapshot | null;
 } {
   const {
     symbol,
@@ -2374,6 +2436,7 @@ function runBacktestWithTrace(
   const tradeUntilMs = Number.isFinite(args.tradeUntilMs) ? (args.tradeUntilMs as number) : requestedEndMs;
 
   let reoptDeferred = false;
+  let openPositionAtEnd: OpenPositionSnapshot | null = null;
   let nextCursorMs = Number.isFinite(requestedEndMs) ? requestedEndMs : tradeUntilMs;
   let endCandle = args.endCandle ?? candles[candles.length - 1];
 
@@ -2382,6 +2445,7 @@ function runBacktestWithTrace(
       engine.step(candles[i], i);
     }
     endCandle = args.endCandle ?? candles[candles.length - 1];
+    openPositionAtEnd = engine.getOpenPositionSnapshot();
     engine.closeAtEnd(endCandle);
   } else {
     let lastStepped: Candle | undefined;
@@ -2407,6 +2471,7 @@ function runBacktestWithTrace(
       }
     }
     if (engine.hasOpenPosition() && lastStepped) {
+      openPositionAtEnd = engine.getOpenPositionSnapshot();
       engine.closeAtEnd(lastStepped);
       endCandle = lastStepped;
       nextCursorMs = reoptDeferred ? tradeUntilMs : (reoptDueMs as number);
@@ -2523,6 +2588,7 @@ function runBacktestWithTrace(
     perBarVirtualReturns: st.perBarVirtualReturns,
     nextCursorMs,
     reoptDeferred,
+    openPositionAtEnd,
   };
 }
 
@@ -2540,9 +2606,11 @@ export function runBacktestWithReturns(args: TailMultRunBacktestArgs): {
   perBarVirtualReturns: number[];
   nextCursorMs: number;
   reoptDeferred: boolean;
+  /** Position closed only because the run ended. Null when the run ended flat. */
+  openPositionAtEnd: OpenPositionSnapshot | null;
 } {
-  const { summary, perBarReturns, perBarVirtualReturns, nextCursorMs, reoptDeferred } =
+  const { summary, perBarReturns, perBarVirtualReturns, nextCursorMs, reoptDeferred, openPositionAtEnd } =
     runBacktestWithTrace(args);
-  return { summary, perBarReturns, perBarVirtualReturns, nextCursorMs, reoptDeferred };
+  return { summary, perBarReturns, perBarVirtualReturns, nextCursorMs, reoptDeferred, openPositionAtEnd };
 }
 

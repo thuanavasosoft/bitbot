@@ -29,6 +29,7 @@ import CombWaitForSignalState from "./comb-states/comb-wait-for-signal.state";
 import CombWaitForResolveState from "./comb-states/comb-wait-for-resolve.state";
 import CombStoppedState from "./comb-states/comb-stopped.state";
 import CombCandleWatcher from "./comb-candle-watcher";
+import CombPositionRestore from "./comb-position-restore";
 import CombOptimizationLoop from "./comb-optimization-loop";
 import CombTelegramHandler from "./comb-telegram-handler";
 import {
@@ -396,6 +397,7 @@ class CombBotInstance {
   stoppedState: CombStoppedState;
   combCandleWatcher: CombCandleWatcher;
   optimizationLoop: CombOptimizationLoop;
+  positionRestore: CombPositionRestore;
   telegramHandler: CombTelegramHandler;
   currentState: CombState;
   combinationBot: CombinationBot;
@@ -475,6 +477,7 @@ class CombBotInstance {
     this.stoppedState = new CombStoppedState(this);
     this.combCandleWatcher = new CombCandleWatcher(this);
     this.optimizationLoop = new CombOptimizationLoop(this, this.optimizationLoopStartTimeMs);
+    this.positionRestore = new CombPositionRestore(this);
     this.telegramHandler = new CombTelegramHandler(this);
     this.currentState = this.startingState;
   }
@@ -2026,8 +2029,10 @@ class CombBotInstance {
               : 0;
         const naturalPnl =
           naturalGross != null && Number.isFinite(naturalGross) ? naturalGross - fees : null;
+        // Restored after a restart: the earlier PnL is unknown, so there is nothing to compare.
+        const restoredFlat = activePosition.marginMode === "virtual" && this.virtualCloseNetPnl == null && !skippedOpen;
         const deltaLines =
-          naturalPnl != null
+          naturalPnl != null && !restoredFlat
             ? `\n${pnlSignIcon(virtualPnl)} Booked (closed earlier): ${virtualPnl.toFixed(4)} USDT` +
               `\n${pnlSignIcon(naturalPnl)} If held to ${exitReasonDisplay} @ ${naturalMark}: ${naturalPnl.toFixed(4)} USDT (est. after fees + slippage)` +
               `\n${pnlSignIcon(virtualPnl - naturalPnl)} Early close gained: ${(virtualPnl - naturalPnl).toFixed(4)} USDT`
@@ -2039,7 +2044,9 @@ class CombBotInstance {
         }
         this.queueMsg(
           `🔁 ${this.symbol}: breakout tracking ended by ${exitReasonDisplay}. The bot can enter again.\n` +
-            `The exchange position was already closed earlier (${exitReasonText(closedVia === "close_pos" ? "close_command" : closedVia)}); its PnL is already booked.` +
+            (restoredFlat
+              ? "It was followed virtually after a restart, with no exchange position, so no PnL is booked."
+              : `The exchange position was already closed earlier (${exitReasonText(closedVia === "close_pos" ? "close_command" : closedVia)}); its PnL is already booked.`) +
             (deltaLines ? `\nCompared with holding until now:${deltaLines}` : "")
         );
       }

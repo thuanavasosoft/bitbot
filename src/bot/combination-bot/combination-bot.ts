@@ -539,7 +539,8 @@ class CombinationBot {
       if (
         !inst.currActivePosition ||
         inst.justManuallyClosedBy === "minority_prevention" ||
-        inst.justManuallyClosedBy === "skip_virtual_open"
+        inst.justManuallyClosedBy === "skip_virtual_open" ||
+        inst.justManuallyClosedBy === "restored_virtual"
       ) return [];
       return [{ inst, position: inst.currActivePosition }];
     });
@@ -2481,9 +2482,8 @@ class CombinationBot {
       }
     }
 
-    for (const instance of this.instances) {
-      await this.startInstance(instance);
-    }
+    // Together: a symbol that replays a long backtest must not keep the others from managing their positions.
+    await Promise.all(this.instances.map((instance) => this.startInstance(instance)));
 
     const fullMessage = await this.getGeneralFullUpdateMessage();
     const botListLines = this.instances.map((inst, i) => `Bot ${i + 1}: ${inst.symbol}`).join("\n");

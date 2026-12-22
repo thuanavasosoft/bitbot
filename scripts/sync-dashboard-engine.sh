@@ -15,6 +15,7 @@ FILES=(
   trailMultOptimization/partialTpSrRocCycle.ts
   trailMultOptimization/profitMilestonePath.ts
   trailMultOptimization/multiplierCandidates.ts
+  trailMultOptimization/optimizationSchedule.ts
 )
 [ -d "$SRC" ] || { echo "Dashboard backtest dir not found: $SRC" >&2; exit 1; }
 rm -rf "$DST"; mkdir -p "$DST/trailMultOptimization"

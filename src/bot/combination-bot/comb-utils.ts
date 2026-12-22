@@ -131,19 +131,9 @@ export async function getLtpOrMarkPrice(symbol: string): Promise<number> {
 class CombUtils {
   constructor(private bot: CombBotInstance) { }
 
-  async updateCurrTrailMultiplier(): Promise<void> {
-    const startOptimizationDate = new Date();
-    this.bot.queueMsg(`🚂 Updating current trail multiplier... at ${toIso(startOptimizationDate.getTime())}`);
-
-    const endFetchCandles = new Date();
-    endFetchCandles.setSeconds(0);
-    endFetchCandles.setMilliseconds(0);
-    this.bot.lastOptimizationAtMs = endFetchCandles.getTime();
-    snapCombLastOptimizationToSchedule(this.bot, endFetchCandles.getTime());
-    // Window end is the reoptimization boundary (the grid slot when OPTIMIZATION_LOOP_START_TIME is set),
-    // exactly like the dashboard walk-forward. See comb-trail-backtest.ts.
-    const windowEndMs = this.bot.lastOptimizationAtMs;
-    const objectiveCfg: TrailObjectiveConfig = {
+  /** What the trail-multiplier objective reads. Also used by the restart replay. */
+  buildObjectiveConfig(): TrailObjectiveConfig {
+    return {
       symbol: this.bot.symbol,
       margin: this.bot.configuredMargin,
       ...(this.bot.tradeMarginMode === "percent_balance" &&
@@ -158,6 +148,21 @@ class CombUtils {
       pricePrecision: this.bot.pricePrecision,
       leverageBrackets: this.bot.symbolInfo?.leverageBrackets ?? [],
     };
+  }
+
+  async updateCurrTrailMultiplier(): Promise<void> {
+    const startOptimizationDate = new Date();
+    this.bot.queueMsg(`🚂 Updating current trail multiplier... at ${toIso(startOptimizationDate.getTime())}`);
+
+    const endFetchCandles = new Date();
+    endFetchCandles.setSeconds(0);
+    endFetchCandles.setMilliseconds(0);
+    this.bot.lastOptimizationAtMs = endFetchCandles.getTime();
+    snapCombLastOptimizationToSchedule(this.bot, endFetchCandles.getTime());
+    // Window end is the reoptimization boundary (the grid slot when OPTIMIZATION_LOOP_START_TIME is set),
+    // exactly like the dashboard walk-forward. See comb-trail-backtest.ts.
+    const windowEndMs = this.bot.lastOptimizationAtMs;
+    const objectiveCfg = this.buildObjectiveConfig();
     if (!objectiveCfg.leverageBrackets.length) {
       console.warn(`[COMB] ${this.bot.symbol}: no leverage brackets from the exchange; objective liquidation may differ from the dashboard.`);
     }

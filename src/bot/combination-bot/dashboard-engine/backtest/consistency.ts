@@ -6,6 +6,9 @@ export const PNL_TO_ULCER_NO_DRAWDOWN = 999;
 /** Share of the best positions removed for the "base" test (b). At least one position is removed. */
 export const TOP_POSITIONS_FRACTION = 0.05;
 
+/** Filter (c): over the last 12 months, PnL must be at least this many times the sum of all losing periods. */
+export const MIN_PNL_TO_TOTAL_LOSSES = 1.5;
+
 export type PositionConsistency = {
   positions: number;
   totalPnl: number;
@@ -21,6 +24,12 @@ export type PositionConsistency = {
   topPositionsRemoved: number;
   /** Rule (b): PnL with the best 5% positions removed. Must be ≥ 0: the base pays for itself. */
   pnlWithoutTopPositions: number;
+  /** Losing periods: each run of positions below the equity peak, until a new peak (an open one at the end counts). */
+  losingPeriods: number;
+  /** Sum over all losing periods of (peak − trough), USDT. Every loss the curve had to give back, not only the deepest. */
+  totalLosses: number;
+  /** Filter (c): totalPnl / totalLosses, ≥ MIN_PNL_TO_TOTAL_LOSSES over the last 12 months. 999 with no loss and a positive PnL. */
+  pnlToTotalLosses: number;
 };
 
 /**
@@ -36,19 +45,27 @@ export function positionConsistency(pnls: readonly number[]): PositionConsistenc
   let maxDrawdown = 0;
   let underwater = 0;
   let longestUnderwater = 0;
+  let losingPeriods = 0;
+  let totalLosses = 0;
+  let periodLoss = 0;
   for (const pnl of pnls) {
     equity += pnl;
     if (equity >= peak) {
       peak = equity;
       underwater = 0;
+      totalLosses += periodLoss;
+      periodLoss = 0;
     } else {
+      if (underwater === 0) losingPeriods += 1;
       underwater += 1;
       longestUnderwater = Math.max(longestUnderwater, underwater);
     }
     const dd = peak - equity;
     sumSq += dd * dd;
     maxDrawdown = Math.max(maxDrawdown, dd);
+    periodLoss = Math.max(periodLoss, dd);
   }
+  totalLosses += periodLoss;
   const ulcerIndex = n > 0 ? Math.sqrt(sumSq / n) : 0;
   const pnlToUlcer =
     ulcerIndex > 0 ? equity / ulcerIndex : equity > 0 ? PNL_TO_ULCER_NO_DRAWDOWN : 0;
@@ -64,6 +81,10 @@ export function positionConsistency(pnls: readonly number[]): PositionConsistenc
     longestUnderwaterPositions: longestUnderwater,
     topPositionsRemoved,
     pnlWithoutTopPositions: equity - topSum,
+    losingPeriods,
+    totalLosses,
+    pnlToTotalLosses:
+      totalLosses > 0 ? equity / totalLosses : equity > 0 ? PNL_TO_ULCER_NO_DRAWDOWN : 0,
   };
 }
 

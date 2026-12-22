@@ -79,7 +79,7 @@ export type CombPnlHistoryPoint = {
 };
 
 /** Indicates position was closed but state should be preserved until trailing stop triggers. */
-export type JustManuallyClosedBy = "close_pos" | "minority_prevention" | "margin_stop_loss" | "bad_signal" | "hard_take_profit" | "trail_cut" | "virtual_trail" | "skip_virtual_open";
+export type JustManuallyClosedBy = "close_pos" | "minority_prevention" | "margin_stop_loss" | "bad_signal" | "hard_take_profit" | "trail_cut" | "virtual_trail" | "skip_virtual_open" | "restored_virtual";
 
 export type TrailCutMode = "multiplier" | "extreme";
 

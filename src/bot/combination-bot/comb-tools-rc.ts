@@ -1,4 +1,6 @@
 import type CombBotInstance from "./comb-bot-instance";
+import type { CombBadEntryFilter } from "./comb-types";
+import type { BadEntryFilter } from "./dashboard-engine/backtest/badEntryFilters.js";
 import type { TrailMultiplierOptimizationRunCreateBody } from "@/services/backtest-dashboard.service";
 
 /** Tag format: RC_DD-MM-YYYY in UTC. */
@@ -7,6 +9,30 @@ export function formatToolsRcTag(now: Date = new Date()): string {
   const mm = String(now.getUTCMonth() + 1).padStart(2, "0");
   const yyyy = String(now.getUTCFullYear());
   return `RC_${dd}-${mm}-${yyyy}`;
+}
+
+/** Bitbot entry filters in the field names the dashboard engine and API use. */
+export function toDashboardBadEntryFilters(filters: CombBadEntryFilter[]): BadEntryFilter[] {
+  return filters.map((filter) => ({
+    kind: filter.kind ?? "combined",
+    action: filter.action,
+    ...(filter.longHighThreshold != null ? { longHighThreshold: filter.longHighThreshold } : {}),
+    ...(filter.longHighMinThreshold != null ? { longHighMinThreshold: filter.longHighMinThreshold } : {}),
+    ...(filter.shortLowThreshold != null ? { shortLowThreshold: filter.shortLowThreshold } : {}),
+    ...(filter.shortLowMinThreshold != null ? { shortLowMinThreshold: filter.shortLowMinThreshold } : {}),
+    ...(filter.minSRPct != null ? { minPercent: filter.minSRPct } : {}),
+    ...(filter.maxSRPct != null ? { maxPercent: filter.maxSRPct } : {}),
+    ...(filter.rocBetween === true ? { rocBetween: true } : {}),
+    ...(filter.stdDevMinPercent != null ? { stdDevMinPercent: filter.stdDevMinPercent } : {}),
+    ...(filter.stdDevMaxPercent != null ? { stdDevMaxPercent: filter.stdDevMaxPercent } : {}),
+    ...(filter.minUnrealizedPnlPercent != null
+      ? { minUnrealizedPnlPercent: filter.minUnrealizedPnlPercent }
+      : {}),
+    ...(filter.action === "virtual_close"
+      ? { requireConsolidation: filter.requireConsolidation !== false }
+      : {}),
+    ...(filter.mfePullbackPercent != null ? { mfePullbackPercent: filter.mfePullbackPercent } : {}),
+  }));
 }
 
 /**
@@ -86,26 +112,7 @@ export function buildToolsRcRunRequest(
     body.takeProfitPercentage = inst.hardTakeProfitPercent;
   }
   if (inst.badEntryFilters.length > 0) {
-    body.badEntryFilters = inst.badEntryFilters.map((filter) => ({
-      kind: filter.kind ?? "combined",
-      action: filter.action,
-      ...(filter.longHighThreshold != null ? { longHighThreshold: filter.longHighThreshold } : {}),
-      ...(filter.longHighMinThreshold != null ? { longHighMinThreshold: filter.longHighMinThreshold } : {}),
-      ...(filter.shortLowThreshold != null ? { shortLowThreshold: filter.shortLowThreshold } : {}),
-      ...(filter.shortLowMinThreshold != null ? { shortLowMinThreshold: filter.shortLowMinThreshold } : {}),
-      ...(filter.minSRPct != null ? { minPercent: filter.minSRPct } : {}),
-      ...(filter.maxSRPct != null ? { maxPercent: filter.maxSRPct } : {}),
-      ...(filter.rocBetween === true ? { rocBetween: true } : {}),
-      ...(filter.stdDevMinPercent != null ? { stdDevMinPercent: filter.stdDevMinPercent } : {}),
-      ...(filter.stdDevMaxPercent != null ? { stdDevMaxPercent: filter.stdDevMaxPercent } : {}),
-      ...(filter.minUnrealizedPnlPercent != null
-        ? { minUnrealizedPnlPercent: filter.minUnrealizedPnlPercent }
-        : {}),
-      ...(filter.action === "virtual_close"
-        ? { requireConsolidation: filter.requireConsolidation !== false }
-        : {}),
-      ...(filter.mfePullbackPercent != null ? { mfePullbackPercent: filter.mfePullbackPercent } : {}),
-    }));
+    body.badEntryFilters = toDashboardBadEntryFilters(inst.badEntryFilters);
   } else {
     if (inst.badEntryLongRocHighThreshold != null && inst.badEntryLongRocHighThreshold > 0) {
       body.badEntryLongROCHighThreshold = inst.badEntryLongRocHighThreshold;

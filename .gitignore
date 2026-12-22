@@ -3,6 +3,7 @@ dist
 logs
 .env
 env-files/
+.cache/
 *.save
 
 .DS_Store

@@ -30,6 +30,8 @@ function justManuallyClosedViaLabel(by: JustManuallyClosedBy): string {
       return "virtual trail";
     case "skip_virtual_open":
       return "skip virtual open";
+    case "restored_virtual":
+      return "restart (backtest position, no exchange order)";
   }
 }
 

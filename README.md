@@ -8,7 +8,7 @@ here as env variables. `../backtest-dashboard/CLAUDE.md` documents the strategy 
 
 **Contents:** [Before you run it](#before-you-run-it) · [Quick start](#quick-start) ·
 [How a trade works](#how-a-trade-works) · [Virtual closes](#virtual-closes) ·
-[Reoptimization](#reoptimization) · [Position size](#position-size) ·
+[Reoptimization](#reoptimization) · [Restart](#restart) · [Position size](#position-size) ·
 [Minority prevention](#minority-prevention) · [Configuration](#configuration) ·
 [Telegram commands](#telegram-commands) · [Estimated PnL](#estimated-pnl-in-telegram-messages) ·
 [Code map](#code-map) · [Keeping in sync with the dashboard](#keeping-in-sync-with-the-dashboard)
@@ -18,9 +18,8 @@ here as env variables. `../backtest-dashboard/CLAUDE.md` documents the strategy 
 - **It places real market orders** unless `IS_TESTNET=true` (Binance only).
 - **Stops are not on the exchange.** Stop loss, take profit and trailing stops are checked by the running process,
   which then sends a market order. If the process is down, an open position has no stop.
-- **State is in memory.** A restart loses the open position's tracking, PnL history, paper balance and every
-  change made through Telegram. The bot does not pick up a position left open on the exchange, so close positions
-  (`/close_pos all`) before a restart.
+- **State is in memory.** A restart loses PnL history, paper balance and every change made through Telegram. The open
+  position is worked out again from the backtest, see [Restart](#restart). Until that is done it has no stop.
 - **Use Binance One-way position mode.** Orders are sent without a position side.
 - **Don't trade a bot symbol by hand on the same account.** A bot close uses the full live position on that symbol.
 - **Close with `/close_pos`, not on the exchange.** After a manual close on the exchange, the bot records the PnL but
@@ -121,6 +120,78 @@ last `OPTIMIZATION_WINDOW_MINUTES` and uses the most profitable one. A tie goes 
 - `PREVENT_REOPT_CLOSE=false` (default) closes an open position first. With `true`, the position stays open with its
   old multiplier, and the new one starts with the next position.
 
+## Restart
+
+The bot keeps its position in memory, so after a restart it works out which position it should have. Each symbol replays
+the backtest from `OPTIMIZATION_LOOP_START_TIME` to now with its own settings, then compares the result with the exchange:
+
+| Backtest | Exchange | What the bot does |
+|---|---|---|
+| No position | No position | Waits for a breakout |
+| Open | Same side | Manages the exchange position again |
+| Open | No position | Follows it virtually, with no order, until it ends |
+| Closed virtually or skipped by a filter | No position | Follows it virtually until it ends |
+| Anything else | Open position | **Pauses the symbol and sends an alert.** It does not close or manage the position |
+
+While a position is followed virtually, the symbol takes no new entry.
+
+**After an alert, act quickly: the position has no stop.** Close it on the exchange, then send
+`/resume_symbol {SYMBOL}` in the general channel. The check then runs again.
+
+### Setup
+
+1. For each symbol, set the same values as the backtest you follow:
+
+   ```bash
+   COMB_BOT_1_OPTIMIZATION_LOOP_START_TIME=2026-01-01T00:00:00.000Z   # start date of the backtest
+   COMB_BOT_1_PREVENT_REOPT_CLOSE=true                                # true if the backtest keeps positions at reoptimization
+   ```
+
+   Without a start time there is nothing to replay: the symbol starts empty, or pauses if the exchange has a position.
+   If any strategy setting differs from the backtest, the restored position can differ too.
+
+2. Optional, for a faster first start: read old candles from the dashboard database. Use the dashboard backend's values,
+   without `sslmode` or `sslrootcert` in the URL, because they override the two SSL variables.
+
+   ```bash
+   DATABASE_URL=postgresql://user:password@host:5432/backtest_dashboard
+   DATABASE_SSL=require
+   DATABASE_SSL_REJECT_UNAUTHORIZED=false
+   ```
+
+   `false` keeps the connection encrypted but does not check the server's certificate. A self-signed certificate needs
+   it. Use `true` if the certificate comes from a public CA. The bot only reads; a read-only user is enough.
+
+### How long it takes
+
+An open position has **no stop until the replay is done**.
+
+| `PREVENT_REOPT_CLOSE` | What is replayed | Time per symbol |
+|---|---|---|
+| `false` | Since the last reoptimization | A few seconds |
+| `true` | The whole history, because a position can last through several reoptimizations | First start about 30–40 s with the database, several minutes without. Later starts about 10–20 s |
+
+These times are from about two years of candles. Replays run one symbol at a time, so several symbols add up.
+Candles and multipliers are cached in `.cache/comb-restore/`. It is safe to delete: the next start loads them again.
+
+### Limits
+
+- The last day of candles and any holes always come from the exchange. Without the database, or if it fails, everything
+  does. The database is not used on testnet or Kraken.
+- If the replay fails three times, the symbol starts empty with a warning, or pauses if the exchange has a position.
+- A scale-in or partial buy-back that the backtest did while the bot was down is not repeated.
+- `percent_balance` starts again from `STARTING_BALANCE`.
+- Minority prevention is not in the backtest, so a restart can differ from it there.
+
+### Check it against the dashboard
+
+`scripts/verify-restore-parity.ts` replays a stored dashboard run and compares every trade, plus the open position at
+random times. It only reads the database. Run it from `backtest-dashboard/apps/backend`:
+
+```bash
+npx tsx --tsconfig ../../../bitbot/tsconfig.json ../../../bitbot/scripts/verify-restore-parity.ts <run id> 12
+```
+
 ## Position size
 
 | `MARGIN_TRADE_MODE` | Margin per trade | Balance |
@@ -157,6 +228,7 @@ blocked it or a filter skipped it.
 | `COMB_BOT_LABEL` | Name shown in messages |
 | `COMBINATION_BOT_IS_PREVENT_MINORITY` | Minority prevention, default `true` |
 | `BACKTEST_DASHBOARD_URL`, `_USERNAME`, `_PASSWORD` | Only for `/trigger_tools_rc` |
+| `DATABASE_URL`, `DATABASE_SSL`, `DATABASE_SSL_REJECT_UNAUTHORIZED` | Optional. Dashboard Postgres, read only, for the candles used after a [restart](#restart). Same values as the dashboard backend |
 
 ### Per symbol
 
@@ -311,6 +383,7 @@ Use these helpers for any new estimate. `calc_UnrealizedPnl` alone is gross.
 | `…/comb-candle-watcher.ts` | Work done each minute: chart, support/resistance, filters, partial take profit, scale-in |
 | `…/comb-order-executor.ts` | Market orders, with retries and fill detection |
 | `…/comb-optimization-loop.ts`, `…/comb-trail-backtest*.ts` | Reoptimization schedule and multiplier search (worker threads) |
+| `…/comb-position-restore.ts`, `…/comb-backtest-replay*.ts`, `…/comb-replay-candles.ts`, `…/comb-candle-db.ts` | Position after a restart: compare with the exchange, replay, candles |
 | `…/comb-bad-entry-filters.ts` | Entry filter parsing and matching |
 | `…/dashboard-engine/` | Generated copy of the dashboard's backtest engine. **Don't edit** |
 | `src/services/exchange-service/` | Common exchange interface, with Binance and Kraken adapters |

@@ -47,6 +47,7 @@ const EXIT_REASON_TEXT: Record<string, string> = {
   hard_take_profit: "take profit",
   trail_cut: "trail cut",
   virtual_trail: "virtual trail",
+  restored_virtual: "restored from the backtest after a restart",
 };
 
 export function exitReasonText(reason: string | undefined | null): string {

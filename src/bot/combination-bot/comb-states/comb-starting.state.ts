@@ -7,6 +7,14 @@ function toIso(ms: number): string {
   return new Date(ms).toISOString();
 }
 
+/** Symbols start together, but their first candle downloads take turns to stay inside the exchange rate limit. */
+let initialOptimizationQueue: Promise<unknown> = Promise.resolve();
+function queueInitialOptimization(task: () => Promise<void>): Promise<void> {
+  const run = initialOptimizationQueue.then(task);
+  initialOptimizationQueue = run.catch(() => undefined);
+  return run;
+}
+
 class CombStartingState {
   constructor(private bot: CombBotInstance) { }
 
@@ -34,18 +42,30 @@ class CombStartingState {
 
   async onEnter() {
     console.log(`[COMB] CombStartingState onEnter symbol=${this.bot.symbol} runId=${this.bot.runId}`);
+    const restore = this.bot.positionRestore;
+    const needsRestore = !restore.done;
+    // A position left open by the previous process already uses the margin and locks the leverage.
+    const leftOpen = needsRestore ? await restore.fetchExchangePosition() : undefined;
     await Promise.all([
-      this._ensureMarginAvailable(),
+      leftOpen ? undefined : this._ensureMarginAvailable(),
       (async () => {
         this.bot.queueMsg(`Updating leverage of ${this.bot.symbol} to X${this.bot.leverage}...`);
-        await ExchangeService.setLeverage(this.bot.symbol, this.bot.leverage);
-        await ExchangeService.setMarginMode(this.bot.symbol, "isolated");
+        try {
+          await ExchangeService.setLeverage(this.bot.symbol, this.bot.leverage);
+          await ExchangeService.setMarginMode(this.bot.symbol, "isolated");
+        } catch (error) {
+          if (!leftOpen) throw error;
+          this.bot.queueMsg(
+            `⚠️ Leverage or margin type not changed while a position is open: ${error instanceof Error ? error.message : String(error)}`
+          );
+          return;
+        }
         this.bot.queueMsg("Leverage and isolated (exchange) margin type updated successfully");
       })(),
       this._loadSymbolInfo(),
     ]);
     if (this.bot.currTrailMultiplier === undefined) {
-      await this.bot.combUtils.updateCurrTrailMultiplier();
+      await queueInitialOptimization(() => this.bot.combUtils.updateCurrTrailMultiplier());
       if (this.bot.currTrailMultiplier !== undefined) {
         this.bot.trailingStopMultiplier = this.bot.currTrailMultiplier;
         const intervalMs = this.bot.updateIntervalMinutes * 60_000;
@@ -62,6 +82,11 @@ class CombStartingState {
           scheduleOrigin
         );
       }
+    }
+    const restored = needsRestore ? await restore.run() : "flat";
+    if (restored === "paused") {
+      this.bot.stateBus.emit(EEventBusEventType.StateChange, this.bot.stoppedState);
+      return;
     }
     this.bot.startOptimizationLoop();
     if (!this.bot.combCandleWatcher.isCandleWatcherStarted) {
@@ -98,6 +123,10 @@ Current trail multiplier: ${this.bot.trailingStopMultiplier}
 Current PnL: ${this.bot.totalActualCalculatedProfit >= 0 ? "🟩" : "🟥"} ${this.bot.totalActualCalculatedProfit.toFixed(4)} USDT
 `;
     this.bot.queueMsg(msg);
+    if (restored === "restored") {
+      this.bot.stateBus.emit(EEventBusEventType.StateChange, this.bot.waitForResolveState);
+      return;
+    }
     this.bot.stateBus.emit(EEventBusEventType.StateChange);
   }
 
