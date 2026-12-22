@@ -792,12 +792,12 @@ class CombBotInstance {
     return qty.times(avgPrice).plus(qty.times(exitPrice)).times(CombBotInstance.DASHBOARD_FEE_RATE);
   }
 
+  /** Net PnL if a stop at this price closed the position (exit slipped 0.1%, minus both taker fees). */
   formatExpectedPnl(price: number | null | undefined): string {
     const position = this.currActivePosition;
     if (price == null || !position || !Number.isFinite(price)) return "";
-    const gross = calc_UnrealizedPnl(position, price);
-    const fees = this.estimateRoundTripFees(position.avgPrice, price, position.size);
-    const pnl = new BigNumber(gross).minus(fees).toNumber();
+    const pnl = this.estimateNetPnlAt(price);
+    if (pnl == null) return "";
     const icon = pnl >= 0 ? "🟩" : "🟥";
     return ` (expected pnl: ${icon} ${pnl.toFixed(2)} USDT)`;
   }
@@ -2012,18 +2012,24 @@ class CombBotInstance {
         const skippedOpen = closedVia === "minority_prevention" || closedVia === "skip_virtual_open";
         const virtualPnl = this.virtualCloseNetPnl ?? (skippedOpen ? 0 : this.lastNetPnl ?? 0);
         const naturalMark = this.getCloseSlippageTriggerPrice(exitReason, _options?.triggerPrice) ?? closedPrice;
+        // Nothing filled here, so estimate the exit like every other estimate: 0.1% adverse slippage.
+        const naturalExit = this.srRocSlipFill(positionSide, naturalMark, true);
         const naturalGross =
           activePosition != null && Number.isFinite(naturalMark) && naturalMark > 0
-            ? calc_UnrealizedPnl(activePosition, naturalMark)
+            ? calc_UnrealizedPnl(activePosition, naturalExit)
             : null;
         const fees =
-          this.virtualCloseNetPnl != null && this.lastFeeEstimate != null ? this.lastFeeEstimate : 0;
+          this.virtualCloseNetPnl != null && this.lastFeeEstimate != null
+            ? this.lastFeeEstimate
+            : activePosition != null
+              ? this.estimateRoundTripFees(activePosition.avgPrice, naturalExit, activePosition.size).toNumber()
+              : 0;
         const naturalPnl =
           naturalGross != null && Number.isFinite(naturalGross) ? naturalGross - fees : null;
         const deltaLines =
           naturalPnl != null
             ? `\n${pnlSignIcon(virtualPnl)} Booked (closed earlier): ${virtualPnl.toFixed(4)} USDT` +
-              `\n${pnlSignIcon(naturalPnl)} If held to ${exitReasonDisplay} @ ${naturalMark}: ${naturalPnl.toFixed(4)} USDT` +
+              `\n${pnlSignIcon(naturalPnl)} If held to ${exitReasonDisplay} @ ${naturalMark}: ${naturalPnl.toFixed(4)} USDT (est. after fees + slippage)` +
               `\n${pnlSignIcon(virtualPnl - naturalPnl)} Early close gained: ${(virtualPnl - naturalPnl).toFixed(4)} USDT`
             : "";
         if (naturalPnl != null) {

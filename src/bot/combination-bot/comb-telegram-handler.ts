@@ -8,7 +8,6 @@ import { EEventBusEventType } from "@/utils/event-bus.util";
 import type CombBotInstance from "./comb-bot-instance";
 import { formatDurationAsHoursMinutes, getCombNextOptimizationRemainingMs } from "./comb-utils";
 import { formatCombJustManuallyClosedIndicator } from "./comb-candle-watcher";
-import { calc_UnrealizedPnl } from "@/utils/maths.util";
 import { exitReasonText, fmtMinutes, fmtSignedPct } from "./comb-msg-format";
 
 function toIso(ms: number): string {
@@ -129,13 +128,13 @@ Average slippage: ~${new BigNumber(avgSlippage).gt(0) ? "🟥" : "🟩"} ${avgSl
     } else {
       const ltp = await ExchangeService.getLTPPrice(b.symbol).catch(() => NaN);
       const held = b.lastEntryTime > 0 ? fmtMinutes(Math.max(1, Math.round((Date.now() - b.lastEntryTime) / 60_000))) : "?";
-      const rom = Number.isFinite(ltp) ? b.romFromEntry(ltp) : null;
-      const upnl = Number.isFinite(ltp) ? calc_UnrealizedPnl(pos, ltp) : null;
+      const rom = Number.isFinite(ltp) ? b.netRomFromEntry(ltp) : null;
+      const upnl = Number.isFinite(ltp) ? b.estimateNetPnlAt(ltp) : null;
       lines.push(`📈 ${b.symbol} ${pos.side.toUpperCase()} · held ${held}`);
       lines.push(
         `Entry ${b.positionEntryPrice(pos)} · now ${Number.isFinite(ltp) ? ltp : "n/a"}` +
-          (rom != null ? ` · ROM ${fmtSignedPct(rom)}` : "") +
-          (upnl != null ? ` · ${money(upnl)} USDT` : ""),
+          (rom != null ? ` · net ROM ${fmtSignedPct(rom)}` : "") +
+          (upnl != null ? ` · net ${money(upnl)} USDT` : ""),
       );
       const trail = b.trailingStopTargets && b.trailingStopTargets.side === pos.side ? b.trailingStopTargets.bufferedLevel.toFixed(b.pricePrecision) : null;
       const stops = [

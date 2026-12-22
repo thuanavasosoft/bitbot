@@ -3,7 +3,7 @@ import type { IPosition, TPositionSide } from "@/services/exchange-service/excha
 import TelegramService, { ETGCommand } from "@/services/telegram.service";
 import { EEventBusEventType } from "@/utils/event-bus.util";
 import { generatePnLProgressionChart } from "@/utils/image-generator.util";
-import { calc_UnrealizedPnl, getRunDuration } from "@/utils/maths.util";
+import { getRunDuration } from "@/utils/maths.util";
 import { formatFeeAwarePnLLine, generateRandomString } from "@/utils/strings.util";
 import { AsyncMutex } from "@/utils/async-mutex.util";
 import BigNumber from "bignumber.js";
@@ -710,8 +710,8 @@ class CombinationBot {
       else if (inst.justManuallyClosedBy || pos.marginMode === "virtual") state = `👻 ${pos.side.toUpperCase()} (virtual)`;
       else {
         const ltp = await ExchangeService.getLTPPrice(inst.symbol).catch(() => NaN);
-        const rom = Number.isFinite(ltp) ? inst.romFromEntry(ltp) : null;
-        state = `📈 ${pos.side.toUpperCase()}${rom != null ? ` ROM ${rom > 0 ? "+" : ""}${rom.toFixed(1)}%` : ""}`;
+        const rom = Number.isFinite(ltp) ? inst.netRomFromEntry(ltp) : null;
+        state = `📈 ${pos.side.toUpperCase()}${rom != null ? ` net ROM ${rom > 0 ? "+" : ""}${rom.toFixed(1)}%` : ""}`;
       }
       lines.push(`${inst.symbol}: ${state} · PnL ${money(inst.totalActualCalculatedProfit)} · ${inst.numberOfTrades} trades`);
     }
@@ -966,7 +966,7 @@ class CombinationBot {
         para,
         "/remove_symbol {SYMBOL} — Gracefully remove a symbol. An active position remains managed until resolved, then the instance is unregistered.",
         para,
-        "/un_pnl — Show current unrealized PnL for all instances (one symbol per line).",
+        "/un_pnl — Show current net unrealized PnL (after fees + slippage) for all instances (one symbol per line).",
         para,
         "/reopt_ls — List all symbols with time until next reoptimization.",
         para,
@@ -2331,9 +2331,8 @@ class CombinationBot {
         return;
       }
       try {
-        const lines: string[] = ["Current strategy unrealized PnL (USDT):", ""];
+        const lines: string[] = ["Current strategy net unrealized PnL (USDT, after fees + 0.1% exit slippage):", ""];
         let totalUnrealizedPnl = 0;
-        let totalBufferedUnrealizedPnl = 0;
         for (const inst of this.instances) {
           const pos = inst.currActivePosition;
           if (!pos) {
@@ -2341,13 +2340,13 @@ class CombinationBot {
             continue;
           }
           const ltpPrice = await ExchangeService.getLTPPrice(inst.symbol);
-          const pnl = calc_UnrealizedPnl(pos, ltpPrice);
-          const bufferedLtpPrice =
-            pos.side === "long" ? ltpPrice * 0.999 : ltpPrice * 1.001;
-          const bufferedUnrealizedPnL = calc_UnrealizedPnl(pos, bufferedLtpPrice);
+          const pnl = inst.estimateNetPnlAt(ltpPrice);
+          if (pnl == null) {
+            lines.push(`${inst.symbol} - PnL unavailable\n`);
+            continue;
+          }
           if (!inst.justManuallyClosedBy) {
             totalUnrealizedPnl += pnl;
-            totalBufferedUnrealizedPnl += bufferedUnrealizedPnL;
           }
           const icon = pnl >= 0 ? "🟩" : "🟥";
           const side = pos.side.toUpperCase();
@@ -2362,13 +2361,11 @@ class CombinationBot {
         );
         if (instancesWithOpenPosition.length > 0) {
           const totalIcon = totalUnrealizedPnl >= 0 ? "🟩" : "🟥";
-          const bufferedIcon = totalBufferedUnrealizedPnl >= 0 ? "🟩" : "🟥";
           const symbolsStr = instancesWithOpenPosition.map((i) => i.symbol).join(", ");
           lines.push(
             "",
             `--- Total (open positions only: ${symbolsStr}) ---`,
-            `Total unrealized PnL: ${totalIcon} ${totalUnrealizedPnl.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })} USDT`,
-            `Total buffered unrealized PnL: ${bufferedIcon} ${totalBufferedUnrealizedPnl.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })} USDT`,
+            `Total net unrealized PnL: ${totalIcon} ${totalUnrealizedPnl.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })} USDT`,
             "",
             `Note: Closed positions are not included in the total unrealized PnL.`
           );
